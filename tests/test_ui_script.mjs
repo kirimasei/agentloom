@@ -124,4 +124,7 @@ assert.ok(!html.includes('us-hermes'), 'index.html should not hardcode us-hermes
 assert.ok(!html.includes('sg-hermes'), 'index.html should not hardcode sg-hermes');
 assert.ok(!html.includes('/root/.secrets'), 'index.html should not hardcode /root/.secrets');
 
+assert.equal(typeof sandbox.head, 'function', 'head() must be defined');
+assert.equal(typeof sandbox.render, 'function', 'render() must be defined');
+
 console.log('ALL UI SCRIPT CHECKS PASSED');

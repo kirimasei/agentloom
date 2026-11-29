@@ -215,6 +215,7 @@ function subline(){const r=tinfo.round_count!=null&&tinfo.max_rounds?`第 ${tinf
  document.title=cur?$('title').textContent+' | AgentLoom':'AgentLoom'}
 function renderArtifactBarHtml(list){return (list||[]).map(f=>`<button type="button" class="chip" data-f="${escapeHtml(f.id)}" data-fn="${escapeHtml(f.filename)}" style="--c:var(--ink)">${escapeHtml(f.filename)} <small>${fmt(f.size_bytes||0)}</small></button>`).join('')}
 function _syncFiles(){$('files').innerHTML=cur?renderArtifactBarHtml(files):''}
+function head(){subline();$('acts').hidden=!cur;$('cls').textContent=closed?'重开':'关闭';$('in').disabled=!!(cur&&closed);$('in').placeholder=cur&&closed?'当前线程已关闭，重开后可继续发送。':PH;_syncFiles()}
 function render(){head();renderRoster();renderRail();renderDec();if(!cur||!msgs.length)renderFeed();else renderLive()}
 
 async function select(id){const my=++seq;cur=id;unread[id]=0;pendingNew=false;msgs=[];tinfo={};$('app').classList.remove('open');renderRail();$('feed').innerHTML='<p class="intro hint">正在加载线程…</p>';
