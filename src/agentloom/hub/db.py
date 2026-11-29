@@ -123,7 +123,7 @@ class HubDatabase:
             result = []
             for row in rows:
                 msg_rows = conn.execute(
-                    "SELECT sender, role, content, mentions, timestamp FROM messages WHERE thread_id=? ORDER BY id ASC",
+                    "SELECT id, sender, role, content, mentions, timestamp FROM messages WHERE thread_id=? ORDER BY id ASC",
                     (row["id"],),
                 ).fetchall()
                 msgs = []
@@ -131,6 +131,7 @@ class HubDatabase:
                     sender = mr["sender"]
                     msgs.append(
                         {
+                            "id": str(mr["id"]),
                             "sender": sender,
                             "role": (mr["role"] or "").strip() or infer_role(sender),
                             "content": mr["content"],
@@ -174,7 +175,7 @@ class HubDatabase:
         finally:
             conn.close()
 
-    def save_thread_and_message_sync(self, thread_snap: tuple, thread_id: str, msg_obj: dict) -> None:
+    def save_thread_and_message_sync(self, thread_snap: tuple, thread_id: str, msg_obj: dict) -> str:
         conn = self._connect()
         try:
             conn.execute(
@@ -190,7 +191,7 @@ class HubDatabase:
                 """,
                 thread_snap,
             )
-            conn.execute(
+            cur = conn.execute(
                 """
                 INSERT INTO messages (thread_id, sender, role, content, mentions, timestamp)
                 VALUES (?, ?, ?, ?, ?, ?)
@@ -204,7 +205,9 @@ class HubDatabase:
                     msg_obj["timestamp"],
                 ),
             )
+            msg_id = str(cur.lastrowid)
             conn.commit()
+            return msg_id
         finally:
             conn.close()
 

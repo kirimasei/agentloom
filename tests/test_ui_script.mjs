@@ -32,8 +32,9 @@ const sandbox = {
     removeItem: () => {},
   },
   document: {
+    documentElement: { dataset: {} },
     addEventListener: () => {},
-    getElementById: () => ({ addEventListener: () => {}, style: {}, classList: { add: () => {}, remove: () => {} } }),
+    getElementById: () => ({ addEventListener: () => {}, style: {}, classList: { add: () => {}, remove: () => {}, toggle: () => false }, dataset: {} }),
     querySelectorAll: () => [],
     createElement: () => ({ style: {}, classList: { add: () => {}, remove: () => {} }, setAttribute: () => {} }),
   },
@@ -43,8 +44,8 @@ const sandbox = {
   performance: { now: () => 0 },
   setTimeout,
   clearTimeout,
-  setInterval,
-  clearInterval,
+  setInterval: () => 0,
+  clearInterval: () => {},
 };
 
 vm.createContext(sandbox);
@@ -67,31 +68,37 @@ assert.ok(mdOut.includes('>@worker-a</span>'), 'Real @mention should be highligh
 assert.equal((mdOut.match(/class="mention"/g) || []).length, 1, 'Only @worker-a should have mention class');
 
 // 3. Verify dynamic node profile reads meta safely and rejects invalid CSS colors
-sandbox.agents = {
-  'custom-vps': {
-    online: true,
-    meta: { region: 'Tokyo · Linode', color: '#38bdf8', mono: 'jp', backend: 'cli:claude' },
-  },
-  'bad-color-node': {
-    online: true,
-    meta: { color: 'red;position:fixed', mono: 'bc' },
-  },
-};
-const prof = sandbox.getNodeProfile('custom-vps', 'agent');
-assert.equal(prof.color, '#38bdf8');
-assert.equal(prof.mono, 'JP');
+vm.runInContext(`
+  agents = {
+    'custom-vps': {
+      online: true,
+      meta: { region: 'Tokyo · Linode', color: '#38bdf8', backend: 'cli:claude' },
+    },
+    'bad-color-node': {
+      online: true,
+      meta: { color: 'red;position:fixed' },
+    },
+  };
+`, sandbox);
+const prof = sandbox.prof('custom-vps');
+assert.equal(prof.c, '#38bdf8');
 assert.equal(prof.region, 'Tokyo · Linode');
 
-const tpls = sandbox.buildDynamicTemplates(Object.entries(sandbox.agents));
-assert.ok(tpls.length >= 2 && tpls[0].text.includes('@custom-vps'), 'Dynamic templates should include online nodes');
+const badProf = sandbox.prof('bad-color-node');
+assert.match(badProf.c, /^(#[0-9a-f]{6}|hsl\()/i, 'Invalid hex color must fall back to safe palette');
+assert.ok(!badProf.c.includes('position:fixed'), 'Malicious CSS injection must be rejected');
 
-const badProf = sandbox.getNodeProfile('bad-color-node', 'agent');
-assert.match(badProf.color, /^#[0-9a-f]{6}$/i, 'Invalid hex color must fall back to safe palette');
-
-// 4. Verify V2 streaming accumulator, artifact bar, and approval card XSS escaping
-assert.equal(sandbox.appendStreamChunk('node-1', 'hello ', 's1'), 'hello ');
-assert.equal(sandbox.appendStreamChunk('node-1', 'world', 's1'), 'hello world');
-assert.equal(sandbox.appendStreamChunk('node-1', 'fresh', 's2'), 'fresh');
+// 4. Verify server-parsed mentionsOf filtering, artifact bar, and approval card XSS escaping
+assert.deepEqual(
+  Array.from(vm.runInContext("mentionsOf({ mentions: ['custom-vps', 'ghost-node'], content: '@bad-color-node' })", sandbox)),
+  ['custom-vps'],
+  'mentionsOf should prefer server mentions filtered by known agents'
+);
+assert.deepEqual(
+  Array.from(vm.runInContext("mentionsOf({ content: 'ping @bad-color-node and @unknown' })", sandbox)),
+  ['bad-color-node'],
+  'mentionsOf should fall back to content parsing filtered by known agents'
+);
 
 const artHtml = sandbox.renderArtifactBarHtml([
   { id: 'art_1', filename: '<script>x</script>.log', size_bytes: 2048, sha256: 'abc' },

@@ -16,7 +16,7 @@ from collections import defaultdict
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
@@ -37,6 +37,88 @@ from agentloom.protocol import (
 
 log = logging.getLogger("agentloom.hub")
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+INDEX_SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "script-src 'self' 'unsafe-inline'; "
+        "connect-src 'self' ws: wss:; "
+        "img-src 'self' data:; "
+        "frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+}
+
+
+class LoginRateLimiter:
+    """Sliding-window rate limiter for failed auth attempts per client IP."""
+
+    def __init__(self, max_failures: int = 10, window_seconds: int = 60):
+        self.max_failures = max_failures
+        self.window_seconds = window_seconds
+        self._failures: dict[str, list[float]] = defaultdict(list)
+
+    @staticmethod
+    def client_ip(request: Request) -> str:
+        xff = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        if xff:
+            return xff
+        return request.client.host if request.client else "unknown"
+
+    def _prune(self, ip: str, now: float) -> list[float]:
+        cutoff = now - self.window_seconds
+        recent = [ts for ts in self._failures.get(ip, []) if ts > cutoff]
+        if recent:
+            self._failures[ip] = recent
+        else:
+            self._failures.pop(ip, None)
+        return recent
+
+    def check(self, request: Request) -> None:
+        now = time.time()
+        ip = self.client_ip(request)
+        recent = self._prune(ip, now)
+        if len(recent) >= self.max_failures:
+            retry_after = max(1, int(self.window_seconds - (now - recent[0])))
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed login attempts; try again later",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+    def record_failure(self, request: Request) -> None:
+        now = time.time()
+        ip = self.client_ip(request)
+        recent = self._prune(ip, now)
+        recent.append(now)
+        self._failures[ip] = recent
+
+    def reset(self, request: Request) -> None:
+        self._failures.pop(self.client_ip(request), None)
+
+
+def normalize_hex_color(value: Any) -> Optional[str]:
+    if isinstance(value, str):
+        v = value.strip()
+        if HEX_COLOR_RE.match(v):
+            return v.lower()
+    return None
+
+
+def sanitize_agent_meta(meta: Optional[dict]) -> dict:
+    if not isinstance(meta, dict):
+        return {}
+    cleaned = dict(meta)
+    if "color" in cleaned:
+        norm = normalize_hex_color(cleaned["color"])
+        if norm:
+            cleaned["color"] = norm
+        else:
+            cleaned.pop("color", None)
+    return cleaned
 
 
 def sanitize_filename(name: str) -> str:
@@ -154,6 +236,11 @@ class ControlRequest(BaseModel):
     action: str
 
 
+class UpdateAgentMetaRequest(BaseModel):
+    color: Optional[str] = None
+    region: Optional[str] = None
+
+
 class CreateTokenRequest(BaseModel):
     name: str
     role: str = "operator"
@@ -206,20 +293,39 @@ class HubState:
         return self._auth
 
     def ensure_agent(self, name: str, role: str = "agent", meta: Optional[dict] = None) -> dict:
+        clean_meta = sanitize_agent_meta(meta)
         if name not in self.agents:
             self.agents[name] = {
                 "name": name,
                 "role": role,
-                "meta": meta or {},
+                "meta": clean_meta,
                 "last_seen": time.time(),
                 "stats": AgentStats(self.cfg.max_replies_per_hour),
                 "working": None,
             }
         else:
             self.agents[name]["last_seen"] = time.time()
-            if meta:
-                self.agents[name]["meta"].update(meta)
+            if clean_meta:
+                self.agents[name]["meta"].update(clean_meta)
         return self.agents[name]
+
+    def known_mentions_for_message(self, msg_obj: dict) -> list[str]:
+        sender = msg_obj.get("sender")
+        raw = msg_obj.get("mentions")
+        if not raw:
+            raw = extract_mentions(msg_obj.get("content", ""), exclude=sender)
+        seen: set[str] = set()
+        known: list[str] = []
+        for m in raw:
+            if m != sender and m in self.agents and m not in seen:
+                seen.add(m)
+                known.append(m)
+        return known
+
+    def serialize_message(self, msg_obj: dict) -> dict:
+        out = dict(msg_obj)
+        out["mentions"] = self.known_mentions_for_message(msg_obj)
+        return out
 
     def get_agent_ws(self, agent_name: str) -> Optional[WebSocket]:
         for ws, name in list(self.connected_agents.items()):
@@ -305,8 +411,10 @@ class HubState:
     async def save_thread(self, thread: Thread) -> None:
         await self.db.run(self.db.save_thread_sync, thread.snapshot_tuple())
 
-    async def save_thread_and_message(self, thread: Thread, msg_obj: dict) -> None:
-        await self.db.run(self.db.save_thread_and_message_sync, thread.snapshot_tuple(), thread.id, msg_obj)
+    async def save_thread_and_message(self, thread: Thread, msg_obj: dict) -> str:
+        msg_id = await self.db.run(self.db.save_thread_and_message_sync, thread.snapshot_tuple(), thread.id, msg_obj)
+        msg_obj["id"] = msg_id
+        return msg_id
 
     def load_threads_from_db(self) -> None:
         rows = self.db.load_threads_sync()
@@ -390,17 +498,23 @@ class HubState:
         role: Optional[str] = None,
         thread: Optional[Thread] = None,
         stream_id: Optional[str] = None,
+        msg_id: Optional[str] = None,
     ) -> None:
         target_thread = thread or (self.threads.get(thread_id) if thread_id else None)
+        known_mentions = self.known_mentions_for_message(
+            {"sender": sender, "content": content, "mentions": mentions}
+        )
         payload = {
             "type": "broadcast",
             "sender": sender,
             "role": role or infer_role(sender),
             "content": content,
-            "mentions": mentions,
+            "mentions": known_mentions,
             "thread_id": thread_id,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
+        if msg_id is not None:
+            payload["id"] = msg_id
         if stream_id:
             payload["stream_id"] = stream_id
         await self.send_to_agents_and_humans(payload, thread=target_thread)
@@ -503,7 +617,15 @@ class HubState:
         await self.save_thread_and_message(thread, msg_obj)
         message_index = len(thread.messages)
 
-        await self.broadcast_message(sender, content, allowed_mentions, thread_id, role=resolved_role, thread=thread)
+        await self.broadcast_message(
+            sender,
+            content,
+            allowed_mentions,
+            thread_id,
+            role=resolved_role,
+            thread=thread,
+            msg_id=msg_obj.get("id"),
+        )
         await self.broadcast_thread_update(thread)
 
         delivered = await self.deliver_to_agents(sender, content, allowed_mentions, thread)
@@ -580,6 +702,7 @@ class HubState:
             role="agent",
             thread=thread,
             stream_id=msg.get("stream_id"),
+            msg_id=msg_obj.get("id"),
         )
         await self.broadcast_thread_update(thread)
         self.notify_thread_waiters(thread_id)
@@ -655,11 +778,21 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
 
     @app.get("/")
     async def root():
-        return FileResponse(str(STATIC_DIR / "index.html"))
+        return FileResponse(str(STATIC_DIR / "index.html"), headers=INDEX_SECURITY_HEADERS)
+
+    login_limiter = LoginRateLimiter()
 
     @app.post("/api/auth/verify")
     @app.get("/api/auth/whoami")
-    async def auth_whoami(principal: Principal = Depends(require_operator)):
+    async def auth_whoami(request: Request):
+        login_limiter.check(request)
+        try:
+            principal = await state.auth.require_operator(request)
+        except HTTPException as exc:
+            if exc.status_code == 401:
+                login_limiter.record_failure(request)
+            raise
+        login_limiter.reset(request)
         return {"ok": True, **principal.to_dict()}
 
     # ── Token Management (Admin Only) ─────────────────────────────────
@@ -738,6 +871,28 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
             raise HTTPException(status_code=502, detail=f"Failed sending control to {agent_name}: {exc}")
         return {"ok": True, "agent": agent_name, "action": action}
 
+    @app.patch("/api/agents/{agent_name}/meta")
+    async def update_agent_meta(
+        agent_name: str,
+        req: UpdateAgentMetaRequest,
+        _admin: Principal = Depends(require_admin),
+    ):
+        if agent_name not in state.agents:
+            raise HTTPException(status_code=404, detail=f"Agent not found: {agent_name}")
+        meta = state.agents[agent_name].setdefault("meta", {})
+        if req.color is not None:
+            if req.color == "":
+                meta.pop("color", None)
+            else:
+                norm = normalize_hex_color(req.color)
+                if not norm:
+                    raise HTTPException(status_code=400, detail="meta.color must be a #rrggbb hex string")
+                meta["color"] = norm
+        if req.region is not None:
+            meta["region"] = req.region.strip()
+        await state.broadcast_agents_update()
+        return {"ok": True, "agent": agent_name, "meta": meta}
+
     # ── Threads & Messaging ───────────────────────────────────────────
     @app.get("/api/threads")
     async def list_threads(principal: Principal = Depends(require_operator)):
@@ -750,6 +905,7 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         thread_id: str,
         limit: int = 100,
         since_index: Optional[int] = None,
+        before: Optional[str] = None,
         principal: Principal = Depends(require_operator),
     ):
         t = state.threads.get(thread_id)
@@ -757,12 +913,23 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Thread not found")
         if not state.can_view_thread(principal, t):
             raise HTTPException(status_code=403, detail="Thread outside token ACL scope")
-        if since_index is not None:
+        safe_limit = max(1, min(limit, 500))
+        if before is not None:
+            idx = next((i for i, m in enumerate(t.messages) if str(m.get("id")) == str(before)), None)
+            if idx is None:
+                raise HTTPException(status_code=404, detail="Message not found")
+            start = max(0, idx - safe_limit)
+            msgs = t.messages[start:idx]
+            has_more = start > 0
+        elif since_index is not None:
             msgs = t.messages[max(0, since_index) :]
+            has_more = False
         else:
-            msgs = t.messages[-limit:]
+            msgs = t.messages[-safe_limit:]
+            has_more = len(t.messages) > safe_limit
         artifacts = await state.db.run(state.db.list_artifacts_sync, thread_id)
-        return {**t.to_dict(), "messages": msgs, "artifacts": artifacts}
+        serialized_msgs = [state.serialize_message(m) for m in msgs]
+        return {**t.to_dict(), "messages": serialized_msgs, "artifacts": artifacts, "has_more": has_more}
 
     @app.patch("/api/threads/{thread_id}")
     async def rename_thread(
