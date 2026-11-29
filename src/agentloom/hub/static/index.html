@@ -176,7 +176,7 @@ function rowMsg(m,p,i){const s=m.sender||'unknown',same=p&&p.sender===s&&p.role!
   return`<article class="row${same?' cont':''}" data-i="${i}" title="${clock(m.timestamp)}" data-raw="${escapeHtml(m.content||'')}">${gut(s,mentionsOf(m))}<div class="b" style="--c:${col(s)}"><div class="who"><b>${escapeHtml(s)}</b><span>${clock(m.timestamp)}</span><button class="cp" type="button">复制</button></div><div class="md">${formatContent(m.content||'')}</div></div></article>`}
 
 function renderRoster(){$('roster').innerHTML=names().map(n=>{const a=agents[n];return`<button type="button" class="chip ${a.online?'':'off'}" data-n="${escapeHtml(n)}" style="--c:${col(n)}" title="${escapeHtml(prof(n).region)}"><i></i>${escapeHtml(n)}${a.online&&a.working?' (执行中)':''}</button>`}).join('')||'<span class="who"><span>等待节点接入中枢…</span></span>';
-  const on=names().filter(n=>agents[n].online).length;$('conn').textContent=ws&&ws.readyState===1?`在线 ${on}/${names().length}`:'重连中…'}
+  const on=names().filter(n=>agents[n].online).length;$('conn').textContent=ws&&ws.readyState===1?`在线 ${on}/${names().length}`:(ws&&ws.readyState===0?'连接中…':'重连中…')}
 
 const plain=t=>String(t||'').replace(/```[\s\S]*?```/g,'[代码块]').replace(/[`*#>_]/g,'').replace(/\s+/g,' ').trim();
 function weave(t){const ps=(t.participants||[]).filter(p=>agents[p]).slice(0,6),ls=t.last_message&&t.last_message.sender;
@@ -241,11 +241,12 @@ function onMsg(m){switch(m.type){
  case'artifact_added':{const a=m.artifact;if(a&&(!a.thread_id||a.thread_id===cur)&&!files.some(f=>f.id===a.id)){files.push(a);head()}break}
  case'error':toast(m.error||'连接异常');if(/token|secret/i.test(m.error||''))logout()}}
 
-function connect(){clearTimeout(rt);ws&&ws.close();ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
+function connect(){clearTimeout(rt);ws&&ws.close();ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');renderRoster();
   ws.onopen=()=>ws.send(JSON.stringify({type:'register',agent_name:'web-ui-'+Math.random().toString(36).slice(2,8),role:'human',token}));
   ws.onmessage=e=>onMsg(JSON.parse(e.data));
   ws.onclose=()=>{renderRoster();if(token)rt=setTimeout(connect,3000)}}
-async function loadAll(){const [t,a]=await Promise.all([api('/api/threads').catch(()=>null),api('/api/approvals').catch(()=>null)]);
+async function loadAll(){const [t,a,ag]=await Promise.all([api('/api/threads').catch(()=>null),api('/api/approvals').catch(()=>null),api('/api/agents').catch(()=>null)]);
+  if(ag&&ag.ok){agents=await ag.json();renderRoster();renderFeed()}
   if(t&&t.ok){threads=await t.json();renderRail()}if(a&&a.ok){apprs=(await a.json()).approvals||[];renderDec()}}
 async function login(t){const r=await fetch('/api/auth/whoami',{headers:{'X-Token':t}}).catch(()=>null);
   if(!r||!r.ok){$('auth').hidden=false;$('autherr').textContent="Token 无效或无权访问，请检查或联系管理员。";localStorage.removeItem('agentloom_token');return}
