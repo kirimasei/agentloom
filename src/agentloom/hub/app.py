@@ -882,7 +882,9 @@ class HubState:
 
         if thread.is_closed:
             if not thread.manually_closed:
-                await self.system_note(thread, f"[熔断] 线程 {thread_id} 已达最大轮数 ({self.cfg.max_rounds})，自动关闭")
+                await self.system_note(
+                    thread, f"[熔断] 线程 {thread_id} 已达最大轮数 ({self.cfg.max_rounds})，自动关闭", persist=True
+                )
             return
         known = [m for m in mentions if m in self.agents]
         if not known:
@@ -891,12 +893,14 @@ class HubState:
             await self.system_note(
                 thread,
                 f"[限流] @{sender} 本小时回复已超过 {self.cfg.max_replies_per_hour} 条：回复已保存，但暂停自动转交给其他节点。",
+                persist=True,
             )
             return
         if self.cfg.max_agent_hops > 0 and thread.agent_hops >= self.cfg.max_agent_hops:
             await self.system_note(
                 thread,
                 f"[接力上限] 节点之间已连续自动转交 {thread.agent_hops} 次，已暂停自动转发；你发一条消息即可重置计数并继续。",
+                persist=True,
             )
             return
         delivered = await self.deliver_to_agents(sender, content, known, thread)
