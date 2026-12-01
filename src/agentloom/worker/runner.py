@@ -12,12 +12,14 @@ Protocol v4 additions over v3:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import re
 import secrets
 import signal
+import sys
 import tempfile
 import time
 from typing import Optional
@@ -25,7 +27,7 @@ from typing import Optional
 import httpx
 import websockets
 
-from agentloom import __version__
+from agentloom import __version__, pathutil
 from agentloom.protocol import (
     APPROVAL_DIRECTIVE_PATTERN,
     ARTIFACT_ID_PATTERN,
@@ -165,6 +167,7 @@ class WorkerRunner:
         auto_download_artifacts: bool = True,
         auto_download_recent: int = 10,
         max_inline_reply: int = 200_000,
+        upload_roots: Optional[list[str]] = None,
     ):
         self.name = name.strip()
         self.server_url = to_ws_url(server_url)
@@ -188,6 +191,13 @@ class WorkerRunner:
         self.auto_download_artifacts = auto_download_artifacts
         self.auto_download_recent = max(0, int(auto_download_recent))
         self.max_inline_reply = max(8000, int(max_inline_reply))
+        # Authorized directories for [[ARTIFACT_UPLOAD]] (empty = unrestricted; secrets are always refused).
+        self.upload_roots = [pathutil.real(r) for r in (upload_roots or []) if r and r.strip()]
+        # Scratch dir the model may write generated files to (always uploadable).
+        self.outbox_dir = os.path.join(tempfile.gettempdir(), "agentloom-outbox")
+        if self.upload_roots:
+            os.makedirs(self.outbox_dir, exist_ok=True)
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
 
         if verbose:
             logging.getLogger("agentloom").setLevel(logging.DEBUG)
@@ -218,13 +228,39 @@ class WorkerRunner:
         self.adapter.set_unsolicited_handler(self._on_unsolicited)
 
     def stop(self) -> None:
+        """Request shutdown; safe from signal handlers (closes the socket so recv() returns at once)."""
         self._running = False
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._close_ws_soon)
+
+    def _close_ws_soon(self) -> None:
+        if self.ws is not None:
+            asyncio.ensure_future(self._safe_close_ws())
+
+    async def _safe_close_ws(self) -> None:
+        with contextlib.suppress(Exception):
+            if self.ws is not None:
+                await self.ws.close()
+
+    def _upload_denied(self, raw_path: str) -> Optional[str]:
+        if not self.upload_roots:
+            return None
+        target = pathutil.real(raw_path)
+        allowed = self.upload_roots + [pathutil.real(self.artifact_inbox_dir), pathutil.real(self.outbox_dir)]
+        if any(pathutil.is_within(target, root) for root in allowed):
+            return None
+        return "outside authorized directories (" + "; ".join(self.upload_roots) + ")"
 
     def _build_meta(self) -> dict:
         meta = self.adapter.build_meta()
         meta["version"] = __version__
         meta["protocol"] = PROTOCOL_VERSION
         meta["artifact_bridge"] = True
+        meta["platform"] = sys.platform
+        if self.upload_roots:
+            meta.setdefault("file_roots", list(self.upload_roots))
         meta["adapter_caps"] = self.adapter.capabilities()
         if self.region:
             meta["region"] = self.region
@@ -251,8 +287,12 @@ class WorkerRunner:
 
     # ── connection ────────────────────────────────────────────────────
     async def connect(self, register_signals: bool = True) -> None:
+        self._loop = asyncio.get_running_loop()
         if register_signals:
-            for sig in (signal.SIGINT, signal.SIGTERM):
+            sigs = [signal.SIGINT, signal.SIGTERM]
+            if hasattr(signal, "SIGBREAK"):  # Windows: Ctrl+Break / console window closed
+                sigs.append(signal.SIGBREAK)
+            for sig in sigs:
                 try:
                     signal.signal(sig, lambda _s, _f: self.stop())
                 except (ValueError, OSError):
@@ -591,6 +631,12 @@ class WorkerRunner:
         max_bytes = self.max_artifact_mb * 1024 * 1024
         async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=20.0)) as client:
             for raw_path, custom_name in directives:
+                denied = self._upload_denied(raw_path)
+                if denied:
+                    line = f"⚠️ [Artifact blocked/failed] {raw_path}: {denied}"
+                    outcomes[(raw_path, custom_name)] = line
+                    receipts.append(line)
+                    continue
                 try:
                     art = await upload_file_async(
                         client,
@@ -725,8 +771,13 @@ class WorkerRunner:
             f"1. Execute requested checks/tasks directly and report verified results.\n"
             f"2. Only @mention another node when handoff is required; never @mention yourself (@{self.name}).\n"
             f"3. To send files or directories back, write them to disk and put `[[ARTIFACT_UPLOAD: /path]]` "
-            f"(or `[[ARTIFACT_UPLOAD: /path | name.ext]]`) on its own line; never upload token/secret files.\n"
-            f"4. To save a durable fact to shared memory: `[[MEMORY: global|project:<name>|agent:{self.name} | title]]` "
+            f"(or `[[ARTIFACT_UPLOAD: /path | name.ext]]`) on its own line; never upload token/secret files."
+            + (
+                f" Uploads are only allowed from: {'; '.join(self.upload_roots)}; write generated files to {self.outbox_dir}.\n"
+                if self.upload_roots
+                else "\n"
+            )
+            + f"4. To save a durable fact to shared memory: `[[MEMORY: global|project:<name>|agent:{self.name} | title]]` "
             f"on its own line, the content on the following lines, then `[[/MEMORY]]`."
         )
 

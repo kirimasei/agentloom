@@ -66,17 +66,26 @@ def _cmd_worker(args: argparse.Namespace) -> None:
         )
         sys.exit(1)
 
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        datefmt="%H:%M:%S",
-    )
+    from agentloom.worker.service import acquire_pid_file, setup_logging
+
+    setup_logging(verbose=args.verbose, log_file=args.log_file)
+    if args.pid_file:
+        acquire_pid_file(args.pid_file)
     token = (args.token or os.environ.get("AGENTLOOM_TOKEN") or "").strip()
-    if not token and args.token_file and os.path.isfile(args.token_file):
-        with open(args.token_file, "r", encoding="utf-8") as f:
+    token_file = os.path.expanduser(args.token_file or "")
+    if not token and token_file and os.path.isfile(token_file):
+        # utf-8-sig: tolerate a BOM written by Windows PowerShell 5 / Notepad
+        with open(token_file, "r", encoding="utf-8-sig") as f:
             token = f.read().strip()
     if not token:
         print("[agentloom] Token required! Pass --token, --token-file, or AGENTLOOM_TOKEN.", file=sys.stderr)
+        sys.exit(1)
+
+    allow_dirs: list[str] = []
+    for item in (args.allow_dir or []) + [os.environ.get("AGENTLOOM_ALLOW_DIRS", "")]:
+        allow_dirs.extend(x.strip() for x in (item or "").split(os.pathsep) if x.strip())
+    if (args.adapter == "files" or args.file_commands) and not allow_dirs:
+        print("[agentloom] --adapter files / --file-commands require at least one --allow-dir", file=sys.stderr)
         sys.exit(1)
 
     capabilities = [c.strip() for c in (args.capabilities or "").split(",") if c.strip()]
@@ -104,7 +113,16 @@ def _cmd_worker(args: argparse.Namespace) -> None:
         session_idle_close=args.session_idle_close,
         add_dirs=[d for d in (args.add_dir or []) if d],
         claude_args=shlex.split(args.claude_args) if args.claude_args else [],
+        yolo_policy=args.yolo_policy,
+        prompt_via=args.cli_prompt_via,
+        cli_encoding=args.cli_encoding,
+        cli_cwd=args.cli_cwd,
+        allow_dirs=allow_dirs,
     )
+    if args.file_commands and args.adapter != "files":
+        from agentloom.worker.adapters.file_ops import FileCommandRouter
+
+        adapter = FileCommandRouter(adapter, allow_dirs)
 
     runner = WorkerRunner(
         name=args.name,
@@ -125,8 +143,14 @@ def _cmd_worker(args: argparse.Namespace) -> None:
         artifact_inbox_dir=args.artifact_inbox_dir,
         auto_download_recent=args.auto_download_recent,
         max_inline_reply=args.max_inline_reply,
+        upload_roots=allow_dirs,
     )
-    asyncio.run(runner.connect())
+    try:
+        asyncio.run(runner.connect())
+    except KeyboardInterrupt:
+        pass
+    if runner._restart_requested:
+        sys.exit(75)  # non-zero so supervisors (systemd Restart=, the Windows launcher loop) restart us
 
 
 def _cmd_mcp(args: argparse.Namespace) -> None:
@@ -318,6 +342,13 @@ def _cmd_memory(args: argparse.Namespace) -> None:
         )
     else:
         res = _http_json("DELETE", f"{base_url}/api/memories/{args.memory_id}", token)
+    if args.memory_action == "list":
+        mems = res.get("memories") or []
+        scopes: dict[str, int] = {}
+        for m in mems:
+            scopes[m.get("scope") or "?"] = scopes.get(m.get("scope") or "?", 0) + 1
+        summary = ", ".join(f"{k}={v}" for k, v in sorted(scopes.items())) or "none visible to this token"
+        print(f"# hub={base_url} memories={len(mems)} ({summary})", file=sys.stderr)
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 
@@ -342,8 +373,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_worker.add_argument(
         "--adapter",
         default="hermes",
-        choices=["claude", "hermes", "openai", "qwenpaw", "cli", "echo"],
-        help="Backend agent adapter",
+        choices=["claude", "hermes", "openai", "qwenpaw", "cli", "echo", "files"],
+        help="Backend agent adapter ('files' = model-free local file access inside --allow-dir)",
     )
     p_worker.add_argument("--token", default="", help="Worker or admin token")
     p_worker.add_argument("--token-file", default="", help="Path to file containing token")
@@ -355,6 +386,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_worker.add_argument("--hermes-bin", default="hermes", help="Hermes CLI binary")
     p_worker.add_argument("--cli-command", default=None, help="Custom CLI command template (supports {prompt})")
     p_worker.add_argument("--cli-preset", default="claude", choices=["claude", "codex", "opencode", "custom"])
+    p_worker.add_argument(
+        "--cli-prompt-via", default="auto", choices=["auto", "arg", "stdin"],
+        help="How the cli adapter passes the prompt (auto = stdin for Windows .cmd shims / very long prompts)",
+    )
+    p_worker.add_argument("--cli-encoding", default="utf-8", help="Output encoding of the cli adapter's command (e.g. gbk)")
+    p_worker.add_argument("--cli-cwd", default=None, help="Working directory for the cli adapter's command")
+    p_worker.add_argument(
+        "--allow-dir", action="append", default=[],
+        help="Authorized directory for file commands / the file panel / artifact uploads "
+        "(repeatable or os.pathsep-separated; also AGENTLOOM_ALLOW_DIRS). When set, uploads outside are refused.",
+    )
+    p_worker.add_argument(
+        "--file-commands", action="store_true",
+        help="Answer /ls /find /cat /get /roots lines locally before delegating to the model adapter",
+    )
+    p_worker.add_argument("--log-file", default=None, help="Also write logs to this rotating UTF-8 file")
+    p_worker.add_argument("--pid-file", default=None, help="Refuse to start if the PID in this file is alive")
     p_worker.add_argument("--region", default="", help="Human-readable region/host label")
     p_worker.add_argument("--color", default="", help="Preferred UI hex color (e.g. #818cf8)")
     p_worker.add_argument("--mono", default="", help="2-char monogram badge for UI")
@@ -386,6 +434,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     g_claude.add_argument("--state-dir", default="", help="Where thread→session state is kept")
     g_claude.add_argument("--policy-file", default="", help="JSON tool policy (extends built-in guard rails)")
+    g_claude.add_argument(
+        "--yolo-policy", default="ask", choices=["ask", "allow"],
+        help="In 'yolo' mode: ask = keep policy-forced confirmations (risky service/system changes); "
+        "allow = auto-approve them too (hard deny rules always apply)",
+    )
     g_claude.add_argument("--max-duration", type=int, default=0, help="Interrupt a turn after N seconds (0 = never)")
     g_claude.add_argument("--max-live-sessions", type=int, default=2, help="Claude processes kept alive at once")
     g_claude.add_argument("--session-idle-close", type=int, default=1800, help="Close idle Claude processes after N seconds")
@@ -490,17 +543,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_mem.add_argument("--token", default="", help="Operator token (or AGENTLOOM_TOKEN)")
     p_mem.add_argument("--token-file", default="", help="Path to file containing token")
     mem_sub = p_mem.add_subparsers(dest="memory_action", required=True)
+
+    def _conn_opts(sp: argparse.ArgumentParser) -> None:
+        # also accept the connection options after the action (`memory list --token X`)
+        sp.add_argument("--url", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+        sp.add_argument("--token", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+        sp.add_argument("--token-file", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+
     mem_ls = mem_sub.add_parser("list", help="List/search memories")
     mem_ls.add_argument("--query", "-q", default="", help="Full-text query")
     mem_ls.add_argument("--scope", default="", help="Comma-separated scopes (global, project:x, agent:y)")
+    _conn_opts(mem_ls)
     mem_ls.set_defaults(func=_cmd_memory)
     mem_add = mem_sub.add_parser("add", help="Add a memory")
     mem_add.add_argument("content", help="Memory text")
     mem_add.add_argument("--title", default="", help="Short title")
     mem_add.add_argument("--scope", default="global", help="global | project:<name> | agent:<name>")
+    _conn_opts(mem_add)
     mem_add.set_defaults(func=_cmd_memory)
     mem_rm = mem_sub.add_parser("delete", help="Delete a memory by id")
     mem_rm.add_argument("memory_id")
+    _conn_opts(mem_rm)
     mem_rm.set_defaults(func=_cmd_memory)
 
     return parser

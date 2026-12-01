@@ -116,6 +116,7 @@ class ClaudeCodeAdapter(BaseAdapter):
         add_dirs: Optional[list[str]] = None,
         extra_args: Optional[list[str]] = None,
         system_prompt: str = "",
+        yolo_policy: str = "ask",
     ):
         self.claude_bin = claude_bin
         self.workdir = workdir or "~"
@@ -139,6 +140,10 @@ class ClaudeCodeAdapter(BaseAdapter):
         self.locks: dict[str, asyncio.Lock] = {}
         self.active: dict[str, RunContext] = {}
         self.modes: dict[str, str] = {}
+        self._latest_settings: dict[str, dict] = {}
+        # In "yolo": "ask" keeps AgentLoom's policy-forced confirmations (risky service/system changes);
+        # "allow" auto-approves them too (hard deny rules such as credential paths always stay).
+        self.yolo_policy = yolo_policy if yolo_policy in ("ask", "allow") else "ask"
         self.must_ask: dict[str, str] = {}
         self.approver = None  # async (thread_id, payload) -> decision dict, set by the runner
         self.usage_handler = None  # async (event) -> None, set by the runner
@@ -386,7 +391,14 @@ class ClaudeCodeAdapter(BaseAdapter):
         tuid = req.get("tool_use_id") or ""
         forced_reason = self.must_ask.pop(tuid, None) if tuid else None
         mode = self.modes.get(thread_id) or self.default_mode
-        if not forced_reason and mode == "yolo":
+        if mode == "yolo" and (not forced_reason or self.yolo_policy == "allow"):
+            if forced_reason:
+                ctx_y = self.active.get(thread_id)
+                if ctx_y:
+                    with contextlib.suppress(Exception):
+                        await ctx_y.emit(
+                            {"kind": "notice", "subtype": "policy", "text": f"全部放行模式已自动放行 {tool}（{forced_reason}）"}
+                        )
             return {"behavior": "allow", "updatedInput": tool_input}
         st = self.state.setdefault(thread_id, {})
         key = host_rule_key(tool, tool_input)
@@ -564,9 +576,23 @@ class ClaudeCodeAdapter(BaseAdapter):
             return True
         return False
 
+    def _needs_restart(self, sess: ClaudeSession, eff: dict) -> bool:
+        """Settings that can only change by restarting the CLI (resumed with --resume, context kept)."""
+        return (
+            (sess.spec.effort or "") != eff["effort"]
+            or os.path.realpath(os.path.expanduser(sess.spec.cwd)) != os.path.realpath(eff["cwd"])
+            or sess.spec.append_system_prompt != self._system_prompt(eff["system_prompt"])
+        )
+
     async def apply_settings(self, thread_id: str, settings: dict) -> None:
+        """Apply UI setting changes now: model / permission mode live, effort / cwd via an immediate restart.
+
+        A restart never interrupts a running turn: it waits for the thread lock (end of the turn), then
+        re-spawns the session with ``--resume`` so the new flags are live before the next message.
+        """
+        self._latest_settings[thread_id] = dict(settings or {})
         eff = self._effective(thread_id, settings)
-        self.modes[thread_id] = eff["mode"]
+        self.modes[thread_id] = eff["mode"]  # host-side yolo/manual decisions switch immediately, even mid-turn
         sess = self.sessions.get(thread_id)
         if not sess or not sess.alive:
             return
@@ -577,15 +603,28 @@ class ClaudeCodeAdapter(BaseAdapter):
                 await sess.set_permission_mode(self._claude_mode(eff["mode"]))
         except Exception as exc:
             log.warning(f"live settings update failed: {exc}")
-        needs_restart = (
-            (sess.spec.effort or "") != eff["effort"]
-            or os.path.realpath(os.path.expanduser(sess.spec.cwd)) != os.path.realpath(eff["cwd"])
-            or sess.spec.append_system_prompt != self._system_prompt(eff["system_prompt"])
-        )
-        if needs_restart and not sess.busy:
+        if not self._needs_restart(sess, eff):
+            return
+        ctx = self.active.get(thread_id)
+        if sess.busy and ctx:
+            with contextlib.suppress(Exception):
+                await ctx.emit(
+                    {"kind": "notice", "subtype": "settings", "text": "推理强度 / 工作目录的修改将在本轮结束后自动生效（会话保留上下文）"}
+                )
+        lock = self.locks.setdefault(thread_id, asyncio.Lock())
+        async with lock:
+            latest = self._effective(thread_id, self._latest_settings.get(thread_id) or settings)
+            cur = self.sessions.get(thread_id)
+            if cur is None or not cur.alive or not self._needs_restart(cur, latest):
+                return  # a run in between already restarted it (or it died)
             self.sessions.pop(thread_id, None)
             with contextlib.suppress(Exception):
-                await sess.close()
+                await cur.close()
+            try:
+                await self._ensure_session(thread_id, latest, None)
+                log.info(f"session for {thread_id} restarted with effort={latest['effort'] or 'default'}, cwd={latest['cwd']}")
+            except Exception as exc:
+                log.warning(f"pre-warming session for {thread_id} failed ({exc}); next message will start it")
 
     async def reset_session(self, thread_id: str) -> None:
         sess = self.sessions.pop(thread_id, None)

@@ -22,15 +22,34 @@ _SENSITIVE_FILENAMES = {
     "shadow",
     "gshadow",
     "sudoers",
+    ".credentials.json",
+    ".git-credentials",
+    ".netrc",
+    "_netrc",
+    ".pypirc",
+    "ntuser.dat",
+    "login data",
+    "cookies",
+    "local state",
 }
-_SENSITIVE_EXTENSIONS = (".token", ".pem", ".key", ".p12", ".pfx")
+_SENSITIVE_EXTENSIONS = (".token", ".pem", ".key", ".p12", ".pfx", ".kdbx", ".ppk")
 _SENSITIVE_DIR_FRAGMENTS = (
     "/.secrets/",
     "/.ssh/",
     "/.agentloom-worker/",
+    "/.aws/",
+    "/.gnupg/",
+    "/.kube/",
+    "/.docker/config.json",
+    "/.config/gh/",
     "/etc/shadow",
     "/etc/gshadow",
     "/etc/sudoers",
+    # Windows credential / registry stores (paths are compared lower-case with '/' separators)
+    "/windows/system32/config/",
+    "/appdata/roaming/microsoft/credentials/",
+    "/appdata/local/microsoft/credentials/",
+    "/appdata/roaming/microsoft/protect/",
 )
 
 

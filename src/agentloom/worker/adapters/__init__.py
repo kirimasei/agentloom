@@ -145,6 +145,7 @@ def create_adapter(kind: str, **kwargs) -> BaseAdapter:
             add_dirs=kwargs.get("add_dirs") or [],
             extra_args=kwargs.get("claude_args") or [],
             system_prompt=kwargs.get("system_prompt") or "",
+            yolo_policy=kwargs.get("yolo_policy") or "ask",
         )
     if normalized == "hermes":
         return HermesAdapter(
@@ -173,8 +174,15 @@ def create_adapter(kind: str, **kwargs) -> BaseAdapter:
             preset=kwargs.get("preset") or "claude",
             timeout=timeout,
             idle_timeout=int(kwargs.get("idle_timeout") or 0),
+            prompt_via=kwargs.get("prompt_via") or "auto",
+            encoding=kwargs.get("cli_encoding") or "utf-8",
+            cwd=kwargs.get("cli_cwd") or None,
         )
     if normalized == "echo":
         return EchoAdapter()
+    if normalized == "files":
+        from agentloom.worker.adapters.file_ops import FileOpsAdapter
 
-    raise ValueError(f"Unknown adapter '{kind}'. Expected one of: claude, hermes, openai, qwenpaw, cli, echo")
+        return FileOpsAdapter(kwargs.get("allow_dirs") or [], policy_file=kwargs.get("policy_file") or "")
+
+    raise ValueError(f"Unknown adapter '{kind}'. Expected one of: claude, hermes, openai, qwenpaw, cli, echo, files")

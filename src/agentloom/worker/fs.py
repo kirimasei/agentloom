@@ -14,6 +14,7 @@ import stat
 import time
 from typing import Optional
 
+from agentloom import pathutil
 from agentloom.worker.claude.policy import ToolPolicy
 
 MAX_LIST = 2000
@@ -34,8 +35,8 @@ def _real(path: str) -> str:
 
 
 def _inside(path: str, root: str) -> bool:
-    root = root.rstrip("/") or "/"
-    return path == root or path.startswith(root + "/") or root == "/"
+    # Windows-safe: drive letters, backslashes and case-insensitive comparison.
+    return pathutil.is_within(path, root)
 
 
 class WorkspaceFS:

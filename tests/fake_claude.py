@@ -204,6 +204,11 @@ while True:
         text_block("read ok" if ran else "read blocked")
         result("read ok" if ran else "read blocked")
         continue
+    if "WHOAMI" in content:
+        who = f"effort={opt('--effort', '')}|pid={os.getpid()}"
+        text_block(who)
+        result(who)
+        continue
     if "BIG" in content:
         big = "x" * 300000
         text_block(big)

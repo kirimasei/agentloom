@@ -30,6 +30,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
+from agentloom import pathutil
+
 # Files whose *contents* must never be read or exfiltrated by an agent.
 DEFAULT_DENY_PATHS: list[str] = [
     "~/.secrets",
@@ -113,8 +115,13 @@ def _has_glob(p: str) -> bool:
 
 
 def _path_matches(path: str, pattern: str) -> bool:
-    """Match an absolute path against a file/dir/glob pattern (dir patterns match descendants)."""
-    pat = _expand(pattern)
+    """Match an absolute path against a file/dir/glob pattern (dir patterns match descendants).
+
+    On Windows both sides are compared as lower-case '/'-separated strings, so a home-relative
+    pattern (expanded to ``C:\\Users\\x/.config/...``) still matches ``C:\\Users\\X\\.config\\...``.
+    """
+    pat = pathutil.match_form(_expand(pattern))
+    path = pathutil.match_form(path)
     if pat.startswith("**/"):
         tail = pat[3:]
         return fnmatch.fnmatch(os.path.basename(path), tail) or fnmatch.fnmatch(path, "*/" + tail)
@@ -147,20 +154,30 @@ def _pattern_forms(pattern: str) -> list[str]:
         forms.update({raw, "~" + rest, "$HOME" + rest, "${HOME}" + rest})
     else:
         forms.add(raw)
+    if pathutil.IS_WINDOWS:
+        for form in list(forms):
+            if form.startswith("~"):
+                forms.update({"%USERPROFILE%" + form[1:], "$env:USERPROFILE" + form[1:]})
+        forms.update({f.replace("/", "\\") for f in list(forms)})
     return [
         re.escape(form).replace(r"\*\*", r"[^\s'\"]*").replace(r"\*", r"[^\s'\"/]*").replace(r"\?", ".")
         for form in sorted(forms)
     ]
 
 
+# Windows: paths are case-insensitive and may end at a backslash.
+_RX_FLAGS = re.IGNORECASE if pathutil.IS_WINDOWS else 0
+_PATH_END = r"(?:[/\\\s'\";|&)]|$)" if pathutil.IS_WINDOWS else r"(?:[/\s'\";|&)]|$)"
+
+
 def _pattern_regexes(pattern: str) -> list[re.Pattern]:
     """Regexes that find a path pattern mentioned anywhere inside a shell command."""
-    return [re.compile(f + r"(?:[/\s'\";|&)]|$)") for f in _pattern_forms(pattern)]
+    return [re.compile(f + _PATH_END, _RX_FLAGS) for f in _pattern_forms(pattern)]
 
 
 def _redirect_regexes(pattern: str) -> list[re.Pattern]:
     """Regexes that find a shell redirection *into* a path pattern (``> path`` / ``>> path``)."""
-    return [re.compile(r">>?\|?\s*['\"]?" + f + r"(?:[/\s'\";|&)]|$)") for f in _pattern_forms(pattern)]
+    return [re.compile(r">>?\|?\s*['\"]?" + f + _PATH_END, _RX_FLAGS) for f in _pattern_forms(pattern)]
 
 
 @dataclass
