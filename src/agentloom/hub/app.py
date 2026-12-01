@@ -341,6 +341,13 @@ class UpdateTokenRequest(BaseModel):
     kind: str
 
 
+class NodeDefaultsRequest(BaseModel):
+    """None = unchanged, "" = remove (fall back to the worker's own default)."""
+    model: Optional[str] = None
+    effort: Optional[str] = None
+    permission_mode: Optional[str] = None
+
+
 class AgentApprovalGrantRequest(BaseModel):
     approvers: list[str]
     minutes: int = 120
@@ -438,6 +445,8 @@ class HubState:
         self.agent_profiles: dict[str, dict] = {}
         # Per-thread human grants allowing named agents to decide each other's approvals.
         self.approval_grants: dict[str, dict] = {}
+        # Admin-set per-node defaults (model/effort/permission_mode) below thread settings.
+        self.node_defaults: dict[str, dict] = {}
 
     # ── agent-to-agent approvals ──────────────────────────────────────
     def active_grant(self, thread_id: Optional[str]) -> Optional[dict]:
@@ -622,6 +631,7 @@ class HubState:
                 "total_messages": info["stats"].total_messages,
                 "can_reply": info["stats"].can_reply(),
                 "meta": {**(info.get("meta") or {}), **(self.agent_profiles.get(name) or {})},
+                "node_defaults": self.node_defaults.get(name) or {},
                 "working": working,
                 "usage": info.get("usage"),
             }
@@ -685,8 +695,10 @@ class HubState:
 
     # ── settings & memories ───────────────────────────────────────────
     def effective_settings(self, thread_id: str, agent: str) -> dict:
+        """thread (agent-specific) > thread (common) > node defaults > the worker's own CLI defaults."""
         per_thread = self.thread_settings.get(thread_id) or {}
-        out = dict(per_thread.get("") or {})
+        out = dict(self.node_defaults.get(agent) or {})
+        out.update(per_thread.get("") or {})
         out.update(per_thread.get(agent) or {})
         return out
 
@@ -1158,6 +1170,7 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         state.load_threads_from_db()
         state.agent_profiles = state.db.load_agent_profiles_sync()
         state.approval_grants = state.db.load_approval_grants_sync()
+        state.node_defaults = state.db.load_node_defaults_sync()
         task = asyncio.create_task(heartbeat_checker())
         try:
             yield
@@ -1316,6 +1329,47 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         await state.broadcast_agents_update()
         reported = (state.agents.get(agent_name) or {}).get("meta") or {}
         return {"ok": True, "agent": agent_name, "overrides": overrides, "meta": {**reported, **overrides}}
+
+    @app.get("/api/agents/{agent_name}/defaults")
+    async def get_node_defaults(agent_name: str, principal: Principal = Depends(require_operator)):
+        if not principal.can_access_agent(agent_name):
+            raise HTTPException(status_code=403, detail="Node outside token ACL scope")
+        return {"agent": agent_name, "defaults": state.node_defaults.get(agent_name) or {}}
+
+    @app.put("/api/agents/{agent_name}/defaults")
+    async def put_node_defaults(agent_name: str, req: NodeDefaultsRequest, admin: Principal = Depends(require_admin)):
+        if agent_name not in state.agents and agent_name not in state.node_defaults:
+            raise HTTPException(status_code=404, detail=f"Agent not found: {agent_name}")
+        current = dict(state.node_defaults.get(agent_name) or {})
+        for key in ("model", "effort", "permission_mode"):
+            val = getattr(req, key)
+            if val is None:
+                continue
+            val = val.strip()[: SETTINGS_KEYS[key]]
+            if val:
+                current[key] = val
+            else:
+                current.pop(key, None)
+        await state.db.run(state.db.save_node_defaults_sync, agent_name, current, admin.name)
+        if current:
+            state.node_defaults[agent_name] = current
+        else:
+            state.node_defaults.pop(agent_name, None)
+        await state.broadcast_agents_update()
+        # live sessions of recently active threads pick the new defaults up right away
+        pushed = 0
+        if state.is_agent_online(agent_name):
+            horizon = datetime.now(timezone.utc).timestamp() - 24 * 3600
+            for t in list(state.threads.values()):
+                involved = agent_name in t.agent_senders or agent_name in (state.thread_settings.get(t.id) or {})
+                if not involved or t.last_activity.timestamp() < horizon:
+                    continue
+                await state.send_to_agent(
+                    agent_name,
+                    {"type": "settings_update", "thread_id": t.id, "settings": state.effective_settings(t.id, agent_name)},
+                )
+                pushed += 1
+        return {"ok": True, "agent": agent_name, "defaults": current, "threads_updated": pushed}
 
     # ── Threads & Messaging ───────────────────────────────────────────
     @app.get("/api/threads")

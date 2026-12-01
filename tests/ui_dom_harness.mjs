@@ -15,7 +15,8 @@ const TID = 'thread-1-abc';
 const caps = {
   models: [{ id: '', label: '默认' }, { id: 'opus', label: 'Opus' }, { id: 'haiku', label: 'Haiku' }],
   efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-  permission_modes: [{ id: 'manual', label: '每次询问' }, { id: 'yolo', label: '全部放行' }],
+  permission_modes: [{ id: 'manual', label: '每次询问', desc: 'ask first' }, { id: 'yolo', label: '全部放行', desc: 'allow all' },
+    { id: 'auto', label: '自动', desc: 'classifier', advanced: true }],
   features: ['stream_events', 'approvals', 'interrupt', 'sessions', 'settings', 'cwd', 'fs'],
   defaults: { model: '', effort: 'high', permission_mode: 'manual', cwd: '~' },
 };
@@ -66,6 +67,7 @@ function route(url, opts = {}) {
   if (p === `/api/threads/${TID}/fs/export`) return { artifact: { id: 'art_5_bbbbbbbb', filename: 'a.py' } };
   if (p === `/api/threads/${TID}/agent-approvals` && m === 'GET') return { thread_id: TID, grant: null };
   if (p === `/api/threads/${TID}/agent-approvals` && m === 'PUT') return { ok: true, grant: { active: true } };
+  if (p === '/api/agents/cc/defaults' && m === 'PUT') return { ok: true, agent: 'cc', defaults: JSON.parse(opts.body) };
   if (p === '/api/tokens' && m === 'GET') return { tokens: [{ id: 'tok_1', name: 'kimi', role: 'operator', kind: 'agent', token_prefix: 'al_op_x...', allowed_agents: ['*'] },
     { id: 'tok_2', name: 'friend', role: 'operator', kind: '', token_prefix: 'al_op_y...', allowed_agents: ['cc'] }] };
   if (p.startsWith('/api/approvals/') && p.endsWith('/decide')) return { ok: true, approval: { id: 'apr_1', status: 'approved' } };
@@ -90,7 +92,7 @@ const dom = new JSDOM(html, {
     w.requestAnimationFrame = fn => setTimeout(fn, 0);
     w.HTMLDialogElement.prototype.showModal = function () { this.open = true };
     w.HTMLDialogElement.prototype.close = function () { this.open = false };
-    w.confirm = () => true;
+    w.confirm = (msg) => { w.__confirms = (w.__confirms || 0) + 1; return true; };
     w.URL.createObjectURL = () => 'blob:x';
     w.addEventListener('error', e => errors.push('window.error: ' + (e.error && e.error.stack || e.message)));
     w.addEventListener('unhandledrejection', e => errors.push('unhandled: ' + (e.reason && e.reason.stack || e.reason)));
@@ -197,6 +199,9 @@ check(!sent.some(s => s.type === 'message' && s.content.includes('/model')), 'sl
 $('in').dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true }));
 await tick(60);
 check(calls.filter(c => c === `PUT /api/threads/${TID}/settings`).length >= 2, 'Shift+Tab cycles permission mode');
+check(w.__confirms === 1, 'switching to yolo asks for confirmation once');
+check($('pp').querySelector('optgroup[label="高级"] option[value="auto"]'), 'advanced permission modes grouped');
+check(/默认/.test($('pm').options[0].textContent) && !$('pm').options[0].textContent.includes('模型：'), 'compact model pill label');
 
 // attachments: upload flow then send includes artifact reference
 w.eval("addFiles([new File(['0123456789'], 'f.txt', {type:'text/plain'})])");
@@ -211,10 +216,14 @@ check(withFile && withFile.content.includes('art_9_aaaaaaaa'), 'attachment refer
 
 // dialogs
 $('setb').click(); await tick(60);
-check($('setd').open && $('setbody').querySelectorAll('select').length === 3, 'settings dialog with 3 selects');
+check($('setd').open && $('setbody').querySelectorAll('fieldset[data-agent] select').length === 2 && $('setbody').querySelector('.slider input[type=range]'), 'settings dialog: model + mode selects, effort slider');
+const rng = $('setbody').querySelector('.slider input[type=range]');
+rng.value = String(rng.dataset.levels.split(',').indexOf('max')); rng.dispatchEvent(new w.Event('input', { bubbles: true }));
+check($('setbody').querySelector('.slider output').textContent === '最大', 'slider label follows the value');
 check($('revfs') && !$('reven').checked, 'admin sees the agent cross-review section (off)');
 $('reven').checked = true; $('revap').value = 'cc, kimi'; $('revmin').value = '30'; $('revmax').value = '5';
 $('setsave').click(); await tick(60);
+check(JSON.parse(bodies[`PUT /api/threads/${TID}/settings`] || '{}').settings?.effort === 'max' || calls.filter(c => c === `PUT /api/threads/${TID}/settings`).length >= 3, 'slider value saved as effort');
 const grantBody = JSON.parse(bodies[`PUT /api/threads/${TID}/agent-approvals`] || '{}');
 check(JSON.stringify(grantBody.approvers) === '["cc","kimi"]' && grantBody.minutes === 30 && grantBody.max_decisions === 5, 'grant saved: ' + JSON.stringify(grantBody));
 push({ type: 'thread_update', thread: { id: TID, agent_approvals: { active: true, approvers: ['cc', 'kimi'], used: 1, max_decisions: 5, remaining_seconds: 600 } } });
@@ -233,9 +242,16 @@ check(JSON.parse(bodies['PATCH /api/tokens/tok_2'] || '{}').kind === 'agent', 't
 $('tkx').click();
 $('agents').querySelector('.ag[data-n="cc"]').dispatchEvent(new w.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
 await tick(30);
-check($('agd').open, 'right-click opens the label editor for admins');
+check($('agd').open && $('agdm') && $('agdp'), 'right-click opens node settings (labels + defaults)');
+$('agdm').value = 'haiku'; $('agdp').value = 'manual';
 $('agr').value = '甲骨文B · 主力'; $('agm').value = 'ob'; $('agc').value = '#22c55e'; $('ags').click(); await tick(60);
 check(JSON.parse(bodies['PATCH /api/agents/cc/meta'] || '{}').region === '甲骨文B · 主力', 'label saved via PATCH meta');
+check(JSON.parse(bodies['PUT /api/agents/cc/defaults'] || '{}').model === 'haiku', 'node defaults saved via PUT defaults');
+check(!$('nodes').hidden, 'node settings button visible for admins');
+push({ type: 'broadcast', sender: 'cc', role: 'agent', content: 'restarted caddy', thread_id: TID, id: '9', timestamp: new Date().toISOString(),
+  meta: { ok: true, audit: [{ tool: 'Bash', summary: 'systemctl restart caddy', reason: '高风险命令' }] } });
+await tick(40);
+check($('feed').querySelector('details.audit') && $('feed').querySelector('details.audit').textContent.includes('systemctl restart caddy'), 'yolo audit trail under the reply');
 $('filb').click(); await tick(60);
 check($('fild').open && $('fillist').querySelector('[data-pv]') && !$('fillist').querySelector('i'), 'files dialog lists escaped files');
 $('fillist').querySelector('[data-pv]').click(); await tick(60);

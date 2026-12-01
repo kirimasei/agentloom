@@ -47,7 +47,7 @@ param(
     [string]$Mono = "WL",
     [string]$ClaudeBin = "claude",
     [ValidateSet("manual", "acceptEdits", "yolo", "plan")][string]$PermissionMode = "manual",
-    [ValidateSet("ask", "allow")][string]$YoloPolicy = "ask",
+    [ValidateSet("ask", "allow")][string]$YoloPolicy = "allow",
     [int]$Timeout = 0,
     [int]$MaxArtifactMb = 2048,
     [string]$Python = "",

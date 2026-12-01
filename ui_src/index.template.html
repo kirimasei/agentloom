@@ -139,11 +139,13 @@ main{flex:1;display:flex;flex-direction:column;min-width:0;position:relative}
 #in{width:100%;resize:none;border:0;outline:0;background:none;min-height:28px;max-height:300px;padding:4px 4px 6px;line-height:1.55}
 #in:disabled{opacity:.55}
 #tools{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.pill{appearance:none;-webkit-appearance:none;border:1px solid transparent;background:none;border-radius:8px;padding:3px 8px;font-size:13px;color:var(--soft);max-width:200px}
+.pill{appearance:none;-webkit-appearance:none;border:1px solid transparent;background:none;border-radius:8px;padding:3px 8px;font-size:13px;color:var(--soft);max-width:260px}
+.slider{display:flex;align-items:center;gap:8px}.slider input[type=range]{flex:1;min-width:120px}.slider output{min-width:5em;font-size:13px;color:var(--soft)}
+details.audit{margin:4px 0 0;font-size:12px;color:var(--soft)}details.audit summary{cursor:pointer}details.audit ul{margin:4px 0 0 18px;padding:0}details.audit code{font-size:11px}
 .pill:hover{background:var(--hover);color:var(--ink)}
 select.pill{padding-right:8px;cursor:pointer}
 #tools .sp1{flex:1}
-@media(min-width:821px){#tools{flex-wrap:nowrap}#tools .pill{min-width:0;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#send,#att{flex:none!important;overflow:visible!important}}
+@media(min-width:821px){#tools{flex-wrap:nowrap}#tools .pill{min-width:0;flex:0 0 auto;white-space:nowrap}#send,#att{flex:none!important;overflow:visible!important}}
 #send{width:34px;height:34px;border-radius:10px;border:0;background:var(--acc);color:#fff;font-size:17px;line-height:34px;display:grid;place-items:center}
 #send:disabled{opacity:.35;cursor:default}
 #send.stop{background:var(--ink);color:var(--bg)}
@@ -221,6 +223,7 @@ legend{padding:0 6px;font-weight:600}
   <button type="button" class="fb" id="srch">⌕ 搜索全部消息</button>
   <button type="button" class="fb" id="mem">◈ 共享记忆</button>
   <button type="button" class="fb" id="tk" hidden>◇ 凭证管理</button>
+  <button type="button" class="fb" id="nodes" hidden>⚙ 节点设置</button>
   <button type="button" class="fb" id="th">◐ 主题</button>
   <button type="button" class="fb" id="who" title="修改显示昵称"></button>
   <button type="button" class="fb" id="out">⎋ 退出登录</button></div>
@@ -258,8 +261,10 @@ legend{padding:0 6px;font-weight:600}
 <div class="grid4"><label class="fld">名称<input id="tn" placeholder="alice-mcp"></label><label class="fld">角色<select id="tr"><option value="operator">operator（协作）</option><option value="worker">worker（节点）</option><option value="admin">admin（管理）</option></select></label><label class="fld">允许的节点（逗号分隔，* 为全部）<input id="ta" value="*"></label><label class="fld">使用者<select id="tkind"><option value="">按角色默认（operator=人，worker=智能体）</option><option value="human">人类</option><option value="agent">智能体（MCP 客户端等，审批受互审规则约束）</option></select></label></div>
 <div class="row2"><button type="button" class="btn pri" id="mk">签发</button></div><div id="iss"></div><div class="dlist" id="tkl"></div><button type="button" class="btn" id="tkx">关闭</button></dialog>
 
-<dialog id="agd"><h2 id="agh">节点标签</h2><p class="hint">管理员设置会持久保存，并覆盖节点自己上报的标签（节点重连、Hub 重启都不会丢）。留空表示改用节点上报的值。</p>
+<dialog id="agd" class="wide"><h2 id="agh">节点设置</h2><label class="fld">节点<select id="agsel"></select></label>
+<h3 style="margin:12px 0 4px;font-size:14px">显示标签</h3><p class="hint">持久保存，并覆盖节点自己上报的标签（节点重连、Hub 重启都不会丢）。留空则使用节点上报的值。</p>
 <div class="grid4"><label class="fld">地区 / 用途<input id="agr" maxlength="80" placeholder="甲骨文B · 主力Claude"></label><label class="fld">缩写（2 个字符）<input id="agm" maxlength="2" placeholder="OB"></label><label class="fld">颜色<input id="agc" maxlength="7" placeholder="#f97316"></label></div>
+<h3 style="margin:14px 0 4px;font-size:14px">默认模型 / 推理强度 / 权限模式</h3><div id="agdef"></div>
 <div class="row2" style="margin-top:14px"><button type="button" class="btn pri" id="ags">保存</button><button type="button" class="btn" id="agx">取消</button></div></dialog>
 
 <dialog id="setd" class="wide"><h2>会话设置</h2><p class="hint" id="sethint"></p><div id="setbody"></div>

@@ -268,18 +268,89 @@ async def test_effort_switch_restarts_session_immediately(tmp_path):
 @pytest.mark.asyncio
 async def test_yolo_policy_allow_auto_approves_forced_asks(tmp_path):
     async with Hub(tmp_path) as hub:
-        adapter = claude_adapter(tmp_path, yolo_policy="allow")
+        adapter = claude_adapter(tmp_path)  # yolo_policy defaults to "allow" (user decision 1A)
         await hub.worker("cc", adapter)
         async with httpx.AsyncClient(timeout=30) as c:
             r = await c.post(f"{hub.base}/api/send", headers=H, json={"sender": "me", "role": "human", "content": "@cc hi", "wait_for_reply": True, "timeout": 30})
             tid = r.json()["thread_id"]
             await c.put(f"{hub.base}/api/threads/{tid}/settings", headers=H, json={"agent": "cc", "settings": {"permission_mode": "yolo"}})
             r = await c.post(f"{hub.base}/api/send", headers=H, json={"sender": "me", "role": "human", "content": "@cc TOOL:systemctl restart caddy", "thread_id": tid, "wait_for_reply": True, "timeout": 30})
-            assert r.json()["replies"][0]["content"] == "tool ok"
+            reply = r.json()["replies"][0]
+            assert reply["content"] == "tool ok"
+            audit = reply["meta"]["audit"]
+            assert audit[0]["tool"] == "Bash" and "systemctl restart caddy" in audit[0]["summary"] and audit[0]["reason"]
             pend = (await c.get(f"{hub.base}/api/approvals?status=pending&thread_id={tid}", headers=H)).json()["approvals"]
             assert not pend
+            # stored with the message (durable audit record in the thread)
+            msgs = await agent_msgs(c, hub.base, tid, "cc")
+            assert msgs[-1]["meta"]["audit"][0]["tool"] == "Bash"
             # hard deny rules still apply in yolo + allow
             home_secret = os.path.join(os.path.expanduser("~"), ".secrets", "x.txt")
             r = await c.post(f"{hub.base}/api/send", headers=H, json={"sender": "me", "role": "human", "content": f"@cc READ:{home_secret}", "thread_id": tid, "wait_for_reply": True, "timeout": 30})
             assert r.json()["replies"][0]["content"] == "read blocked"
         await adapter.close()
+
+
+
+@pytest.mark.asyncio
+async def test_yolo_policy_ask_keeps_forced_asks_for_humans(tmp_path):
+    async with Hub(tmp_path) as hub:
+        adapter = claude_adapter(tmp_path, yolo_policy="ask")
+        await hub.worker("cc", adapter)
+        async with httpx.AsyncClient(timeout=30) as c:
+            r = await c.post(f"{hub.base}/api/send", headers=H, json={"sender": "me", "role": "human", "content": "@cc hi", "wait_for_reply": True, "timeout": 30})
+            tid = r.json()["thread_id"]
+            await c.put(f"{hub.base}/api/threads/{tid}/settings", headers=H, json={"agent": "cc", "settings": {"permission_mode": "yolo"}})
+            await c.post(f"{hub.base}/api/send", headers=H, json={"sender": "me", "role": "human", "content": "@cc TOOL:systemctl restart caddy", "thread_id": tid})
+
+            async def pending():
+                return (await c.get(f"{hub.base}/api/approvals?status=pending&thread_id={tid}", headers=H)).json()["approvals"]
+
+            apr = (await wait_for(pending))[0]
+            assert apr["payload"]["reason"]
+            await c.post(f"{hub.base}/api/approvals/{apr['id']}/decide", headers=H, json={"decision": "deny", "note": "no"})
+        await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_node_defaults_precedence_live_push_and_persistence(tmp_path):
+    async with Hub(tmp_path) as hub:
+        adapter = claude_adapter(tmp_path)
+        await hub.worker("cc", adapter)
+        async with httpx.AsyncClient(timeout=30) as c:
+            op = (await c.post(f"{hub.base}/api/tokens", headers=H, json={"name": "op", "role": "operator"})).json()["token"]
+            r = await c.put(f"{hub.base}/api/agents/cc/defaults", headers={"X-Token": op}, json={"effort": "low"})
+            assert r.status_code == 403
+            r = await c.put(f"{hub.base}/api/agents/cc/defaults", headers=H, json={"model": "haiku", "effort": "high"})
+            assert r.status_code == 200 and r.json()["defaults"] == {"model": "haiku", "effort": "high"}
+            ag = (await c.get(f"{hub.base}/api/agents", headers=H)).json()["cc"]
+            assert ag["node_defaults"] == {"model": "haiku", "effort": "high"}
+
+            r = await c.post(f"{hub.base}/api/send", headers=H, json={"sender": "me", "role": "human", "content": "@cc WHOAMI", "wait_for_reply": True, "timeout": 30})
+            tid = r.json()["thread_id"]
+            assert r.json()["replies"][0]["content"].startswith("effort=high|")
+            r = await c.post(f"{hub.base}/api/send", headers=H, json={"sender": "me", "role": "human", "content": "@cc model?", "thread_id": tid, "wait_for_reply": True, "timeout": 30})
+            assert r.json()["replies"][0]["content"].startswith("echo[haiku|")
+
+            # changing a node default is pushed to the live session of this (recent) thread
+            await c.put(f"{hub.base}/api/agents/cc/defaults", headers=H, json={"effort": "max"})
+
+            async def bumped():
+                sess = adapter.sessions.get(tid)
+                return sess is not None and sess.alive and sess.spec.effort == "max"
+
+            await wait_for(bumped, timeout=20)
+            # a thread-level setting still wins over the node default
+            await c.put(f"{hub.base}/api/threads/{tid}/settings", headers=H, json={"agent": "cc", "settings": {"effort": "low"}})
+            r = await c.post(f"{hub.base}/api/send", headers=H, json={"sender": "me", "role": "human", "content": "@cc WHOAMI", "thread_id": tid, "wait_for_reply": True, "timeout": 30})
+            assert r.json()["replies"][0]["content"].startswith("effort=low|")
+            # "" removes a default
+            r = await c.put(f"{hub.base}/api/agents/cc/defaults", headers=H, json={"model": ""})
+            assert r.json()["defaults"] == {"effort": "max"}
+        await adapter.close()
+
+    async with Hub(tmp_path) as hub2:
+        await hub2.worker("cc", Scripted())
+        async with httpx.AsyncClient(timeout=30) as c:
+            ag = (await c.get(f"{hub2.base}/api/agents", headers=H)).json()["cc"]
+            assert ag["node_defaults"] == {"effort": "max"}

@@ -38,7 +38,7 @@ powershell -ExecutionPolicy Bypass -File deploy\windows\install-worker.ps1 -Allo
 
 # B) Claude Code 长会话（需要 `where claude` 能找到；npm 安装的 claude.cmd 会被自动拆成 node + cli.js 直接运行）
 powershell -ExecutionPolicy Bypass -File deploy\windows\install-worker.ps1 -AllowDir "D:\Projects" -Adapter claude -CliCwd "D:\Projects"
-#   可选：-PermissionMode yolo -YoloPolicy allow（全部放行；凭证类路径的硬禁止规则始终生效）
+#   可选：-PermissionMode yolo（全部放行：除凭证类等硬禁止规则外自动执行，并记入审计；-YoloPolicy ask 可让高危操作仍走人工审批）
 
 # C) 一次性 CLI（codex / opencode / 自定义 {prompt} 模板）
 powershell -ExecutionPolicy Bypass -File deploy\windows\install-worker.ps1 -AllowDir "D:\Projects" -Adapter cli -CliPreset codex -CliCwd "D:\Projects"

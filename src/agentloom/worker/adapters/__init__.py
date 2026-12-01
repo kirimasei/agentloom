@@ -145,7 +145,7 @@ def create_adapter(kind: str, **kwargs) -> BaseAdapter:
             add_dirs=kwargs.get("add_dirs") or [],
             extra_args=kwargs.get("claude_args") or [],
             system_prompt=kwargs.get("system_prompt") or "",
-            yolo_policy=kwargs.get("yolo_policy") or "ask",
+            yolo_policy=kwargs.get("yolo_policy") or "allow",
         )
     if normalized == "hermes":
         return HermesAdapter(

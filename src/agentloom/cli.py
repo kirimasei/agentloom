@@ -435,9 +435,9 @@ def build_parser() -> argparse.ArgumentParser:
     g_claude.add_argument("--state-dir", default="", help="Where thread→session state is kept")
     g_claude.add_argument("--policy-file", default="", help="JSON tool policy (extends built-in guard rails)")
     g_claude.add_argument(
-        "--yolo-policy", default="ask", choices=["ask", "allow"],
-        help="In 'yolo' mode: ask = keep policy-forced confirmations (risky service/system changes); "
-        "allow = auto-approve them too (hard deny rules always apply)",
+        "--yolo-policy", default="allow", choices=["ask", "allow"],
+        help="In 'yolo' mode: allow (default) = auto-approve everything except hard deny rules, recorded in the "
+        "reply's audit trail; ask = keep policy-forced confirmations (risky service/system changes) for humans",
     )
     g_claude.add_argument("--max-duration", type=int, default=0, help="Interrupt a turn after N seconds (0 = never)")
     g_claude.add_argument("--max-live-sessions", type=int, default=2, help="Claude processes kept alive at once")

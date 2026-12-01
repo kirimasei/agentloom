@@ -37,19 +37,19 @@ log = logging.getLogger("agentloom.worker.claude")
 
 MODELS = [
     {"id": "", "label": "默认"},
-    {"id": "fable", "label": "Fable"},
-    {"id": "opus", "label": "Opus"},
-    {"id": "sonnet", "label": "Sonnet"},
-    {"id": "haiku", "label": "Haiku"},
+    {"id": "fable", "label": "Fable 5.2", "desc": "Claude Fable 5.2"},
+    {"id": "opus", "label": "Opus 5.5", "desc": "复杂工程、深度推理"},
+    {"id": "sonnet", "label": "Sonnet 5.5", "desc": "均衡，适合日常编码"},
+    {"id": "haiku", "label": "Haiku 5.5", "desc": "最快、最省额度，适合轻量任务"},
 ]
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 PERMISSION_MODES = [
-    {"id": "manual", "label": "每次询问"},
-    {"id": "acceptEdits", "label": "自动批准编辑"},
-    {"id": "yolo", "label": "全部放行"},
-    {"id": "plan", "label": "只做计划"},
-    {"id": "auto", "label": "自动模式"},
-    {"id": "dontAsk", "label": "不询问（未授权即拒绝）"},
+    {"id": "manual", "label": "每次询问", "desc": "读取类操作直接执行；修改文件、运行命令前先发审批卡"},
+    {"id": "acceptEdits", "label": "自动接受编辑", "desc": "修改工作目录里的文件不再询问；运行命令仍需审批"},
+    {"id": "plan", "label": "计划模式", "desc": "只读分析并给出方案，不做任何修改"},
+    {"id": "yolo", "label": "全部放行", "desc": "除硬禁止规则（读凭据等）外全部自动执行，自动放行的高危操作会记入审计"},
+    {"id": "auto", "label": "自动（Claude 判断）", "desc": "由 Claude Code 的分类器决定是否询问", "advanced": True},
+    {"id": "dontAsk", "label": "不询问（未授权即拒绝）", "desc": "未预先授权的操作直接拒绝，不弹审批", "advanced": True},
 ]
 _MODE_IDS = {m["id"] for m in PERMISSION_MODES}
 HISTORY_CHAR_BUDGET = 30000
@@ -116,7 +116,7 @@ class ClaudeCodeAdapter(BaseAdapter):
         add_dirs: Optional[list[str]] = None,
         extra_args: Optional[list[str]] = None,
         system_prompt: str = "",
-        yolo_policy: str = "ask",
+        yolo_policy: str = "allow",
     ):
         self.claude_bin = claude_bin
         self.workdir = workdir or "~"
@@ -141,9 +141,10 @@ class ClaudeCodeAdapter(BaseAdapter):
         self.active: dict[str, RunContext] = {}
         self.modes: dict[str, str] = {}
         self._latest_settings: dict[str, dict] = {}
-        # In "yolo": "ask" keeps AgentLoom's policy-forced confirmations (risky service/system changes);
-        # "allow" auto-approves them too (hard deny rules such as credential paths always stay).
-        self.yolo_policy = yolo_policy if yolo_policy in ("ask", "allow") else "ask"
+        # In "yolo": "allow" (default) auto-approves AgentLoom's policy-forced confirmations too and records
+        # them in the reply's audit trail; "ask" keeps them as human approvals. Hard deny rules always apply.
+        self.yolo_policy = yolo_policy if yolo_policy in ("ask", "allow") else "allow"
+        self._audit: dict[str, list[dict]] = {}
         self.must_ask: dict[str, str] = {}
         self.approver = None  # async (thread_id, payload) -> decision dict, set by the runner
         self.usage_handler = None  # async (event) -> None, set by the runner
@@ -393,6 +394,14 @@ class ClaudeCodeAdapter(BaseAdapter):
         mode = self.modes.get(thread_id) or self.default_mode
         if mode == "yolo" and (not forced_reason or self.yolo_policy == "allow"):
             if forced_reason:
+                self._audit.setdefault(thread_id, []).append(
+                    {
+                        "tool": tool,
+                        "summary": _short_input(tool, tool_input)[:300],
+                        "reason": forced_reason,
+                        "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                    }
+                )
                 ctx_y = self.active.get(thread_id)
                 if ctx_y:
                     with contextlib.suppress(Exception):
@@ -529,6 +538,7 @@ class ClaudeCodeAdapter(BaseAdapter):
             eff = self._effective(tid, ctx.settings)
             self.modes[tid] = eff["mode"]
             self.active[tid] = ctx
+            self._audit[tid] = []
             try:
                 for attempt in range(2):
                     try:
@@ -563,6 +573,9 @@ class ClaudeCodeAdapter(BaseAdapter):
                         "cwd": eff["cwd"],
                     }
                 )
+                audit = self._audit.pop(tid, None)
+                if audit:
+                    meta["audit"] = audit[:50]
                 if not sess.alive:
                     self.sessions.pop(tid, None)
                 return RunResult(text=res.text, ok=res.ok, interrupted=res.interrupted, error=res.error, meta=meta)

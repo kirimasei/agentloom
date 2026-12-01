@@ -153,6 +153,12 @@ class HubDatabase:
                     updated_by TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS node_defaults (
+                    agent TEXT PRIMARY KEY,
+                    settings TEXT NOT NULL DEFAULT '{}',
+                    updated_by TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS approval_grants (
                     thread_id TEXT PRIMARY KEY,
                     approvers TEXT NOT NULL DEFAULT '[]',
@@ -515,6 +521,33 @@ class HubDatabase:
                 )
             else:
                 conn.execute("DELETE FROM agent_profiles WHERE name=?", (name,))
+            conn.commit()
+        finally:
+            conn.close()
+
+    # ── Per-node default settings (model / effort / permission mode) ─────
+    def load_node_defaults_sync(self) -> dict[str, dict]:
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT agent, settings FROM node_defaults").fetchall()
+            return {r["agent"]: _loads(r["settings"], {}) for r in rows}
+        finally:
+            conn.close()
+
+    def save_node_defaults_sync(self, agent: str, settings: dict, updated_by: str = "") -> None:
+        conn = self._connect()
+        try:
+            if settings:
+                conn.execute(
+                    """
+                    INSERT INTO node_defaults (agent, settings, updated_by, updated_at) VALUES (?, ?, ?, ?)
+                    ON CONFLICT(agent) DO UPDATE SET settings=excluded.settings,
+                        updated_by=excluded.updated_by, updated_at=excluded.updated_at
+                    """,
+                    (agent, json.dumps(settings, ensure_ascii=False), updated_by, _now()),
+                )
+            else:
+                conn.execute("DELETE FROM node_defaults WHERE agent=?", (agent,))
             conn.commit()
         finally:
             conn.close()

@@ -28,6 +28,10 @@ const fmtN=n=>n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?(n/1e3).toFixed(1)+'k':String
 const names=()=>Object.keys(agents).sort((a,b)=>(agents[b].online-agents[a].online)||a.localeCompare(b));
 const mentionsOf=m=>(m.mentions&&m.mentions.length?m.mentions:[...String(m.content||'').matchAll(/@([\w-]+)/g)].map(x=>x[1])).filter(n=>agents[n]);
 const capsOf=n=>((agents[n]||{}).meta||{}).adapter_caps||null;
+const defsOf=n=>({...((capsOf(n)||{}).defaults||{}),...((agents[n]||{}).node_defaults||{})});
+const modelLabel=(c,id)=>{const m=((c&&c.models)||[]).find(x=>x.id===id);return m?m.label:shortModel(id)};
+const MODE_ICON={manual:'🔒',acceptEdits:'✎',plan:'📋',yolo:'⚡',auto:'🤖',dontAsk:'⛔'};
+const YOLO_TEXT='全部放行：除硬禁止规则（读取凭据文件、删除系统根目录等破坏性命令）外，所有操作都会自动执行，不再弹审批卡；自动放行的高危操作会记录在回复下方的审计里。确定切换吗？';
 const EFFORT={low:'低',medium:'中',high:'高',xhigh:'超高',max:'最大'};
 const effortLabel=e=>EFFORT[e]?`${EFFORT[e]}（${e}）`:e;
 function modeLabel(c,id){const m=((c&&c.permission_modes)||[]).find(x=>x.id===id);return m?m.label:id}
@@ -71,11 +75,13 @@ function toolCard(x){const inp=parseInput(x.input),n=String(x.name||''),st=x.sta
 
 /* ── messages ── */
 const dur=ms=>ms<1000?ms+' ms':fmtSec(ms/1000);
+function auditBlock(x){const a=Array.isArray(x.audit)?x.audit:[];if(!a.length)return'';
+ return`<details class="audit"><summary>🛡 全部放行模式自动批准了 ${a.length} 项高危操作</summary><ul>${a.map(i=>`<li><b>${esc(toolLabel(i.tool||''))}</b> <code>${esc(i.summary||'')}</code><small> — ${esc(i.reason||'')}</small></li>`).join('')}</ul></details>`}
 function metaLine(x){if(!x||typeof x!=='object')return'';const p=[];
  if(x.model)p.push(esc(shortModel(x.model)));if(x.effort)p.push(esc(x.effort));if(x.duration_ms)p.push(dur(x.duration_ms));
  const u=x.usage||{};if(u.output_tokens)p.push(fmtN(u.output_tokens)+' tok');if(typeof x.cost_usd==='number')p.push('$'+x.cost_usd.toFixed(x.cost_usd<.1?4:2));
  if(x.unsolicited)p.push('后台任务');if(x.interrupted)p.push('<span class="err">已中断</span>');else if(x.ok===false)p.push('<span class="err">出错</span>');
- return p.length?`<div class="mf">${p.join(' · ')}</div>`:''}
+ return(p.length?`<div class="mf">${p.join(' · ')}</div>`:'')+auditBlock(x)}
 function asstBody(m){const x=m.meta||{},tl=Array.isArray(x.timeline)?x.timeline:[];let lastText=-1;tl.forEach((t,i)=>{if(t.type==='text')lastText=i});
  const parts=tl.map((t,i)=>t.type==='tool'?toolCard({id:'h'+m.id+'_'+t.id,name:t.name,input:t.input,output:t.output,status:t.ok===false?'error':'done',parent:t.parent}):t.type==='text'&&i!==lastText?`<div class="md">${formatContent(t.text||'')}</div>`:'');
  parts.push(`<div class="md">${formatContent(m.content||'')}</div>`);return parts.join('')}
@@ -149,7 +155,7 @@ function renderSide(){const q=$('ts').value.trim().toLowerCase();
   return`<button type="button" class="ti ${t.id===cur?'on':''}" data-t="${esc(t.id)}" title="${esc(t.topic||t.id)}">${ap?'<span class="st ap" title="待审批"></span>':w?'<span class="st run" title="运行中"></span>':u?'<span class="st un" title="有新消息"></span>':''}<b>${esc(t.topic||t.id)}</b><em>${t.is_closed?'已关闭':ago(t.last_activity)}</em></button>`};
  $('tl').innerHTML=keys.map(g=>{const items=groups.get(g),open=!collapsedGroups.has(g);if(keys.length===1&&g==='')return items.map(row).join('');
   return`<div class="grp"><button type="button" class="gh" data-grp="${esc(g)}">${open?'▾':'▸'} ${esc(g||'未归类')}<small>${items.length}</small></button>${open?items.map(row).join(''):''}</div>`}).join('')||`<p class="hint" style="padding:8px 12px">${q?'没有匹配的对话':'还没有对话'}</p>`;
- $('tk').hidden=!canControl();$('who').textContent='☺ '+me;
+ $('tk').hidden=!canControl();$('nodes').hidden=!canControl();$('who').textContent='☺ '+me;
  $('agents').innerHTML=names().map(n=>{const a=agents[n],u=usageText(a);return`<button type="button" class="ag ${a.online?'':'off'}" data-n="${esc(n)}" style="--c:${col(n)}" title="${esc(prof(n).region)}${u?' · 额度 '+esc(u):''}${canControl()?' · 右键编辑标签，Shift+点击重启':''}"><i></i>${esc(n)}${u?` <small>${esc(u)}</small>`:''}</button>`}).join('');
  const on=names().filter(n=>agents[n].online).length;$('conn').textContent=ws&&ws.readyState===1?'':(ws&&ws.readyState===0?'连接中…':'重连中…');
  document.title=(cur?($('title').textContent+' · '):'')+'AgentLoom'+(on?'':' (无节点在线)')}
@@ -186,19 +192,25 @@ const tgtAgent=()=>$('tgt').value;
 const curSettings=n=>(cur?tset[n]:newSettings[n])||{};
 function renderPills(){const s=$('tgt'),list=names(),v=s.dataset.ready&&(s.value||s.dataset.user)?s.value:defaultTarget();
  s.innerHTML=`<option value="">@ 指定</option>`+list.map(n=>`<option value="${esc(n)}">${agents[n].online?'●':'○'} ${esc(n)}</option>`).join('');s.value=list.includes(v)?v:'';s.dataset.ready='1';
- const n=s.value,c=capsOf(n),cs=curSettings(n),d=(c&&c.defaults)||{};
- const fill=(id,opts,val,def)=>{const el=$(id);el.hidden=!c;if(!c)return;el.innerHTML=opts.map(o=>`<option value="${esc(o.id)}">${esc(o.label)}</option>`).join('');el.value=opts.some(o=>o.id===val)?val:'';if(!el.value&&!opts.some(o=>o.id===''))el.value=def||opts[0].id};
- if(c){const models=[{id:'',label:'模型：默认'+(d.model?`（${shortModel(d.model)}）`:'')},...(c.models||[]).filter(m=>m.id)];if(cs.model&&!models.some(m=>m.id===cs.model))models.push({id:cs.model,label:cs.model});
-  fill('pm',models,cs.model||'');fill('pe',[{id:'',label:'强度：默认'+(d.effort?`（${d.effort}）`:'')},...(c.efforts||[]).map(e=>({id:e,label:'强度：'+effortLabel(e)}))],cs.effort||'');
-  fill('pp',[{id:'',label:'权限：'+(d.permission_mode?modeLabel(c,d.permission_mode):'默认')},...(c.permission_modes||[]).map(m=>({id:m.id,label:'权限：'+m.label}))],cs.permission_mode||'')}
+ const n=s.value,c=capsOf(n),cs=curSettings(n),d=defsOf(n);
+ const opt=o=>`<option value="${esc(o.id)}"${o.desc?` title="${esc(o.desc)}"`:''}>${esc(o.label)}</option>`;
+ const fill=(id,opts,val,tip)=>{const el=$(id);el.hidden=!c;if(!c)return;const main=opts.filter(o=>!o.advanced),adv=opts.filter(o=>o.advanced);
+  el.innerHTML=main.map(opt).join('')+(adv.length?`<optgroup label="高级">${adv.map(opt).join('')}</optgroup>`:'');el.value=opts.some(o=>o.id===val)?val:'';
+  const sel=opts.find(o=>o.id===el.value);el.title=tip+(sel&&sel.desc?'：'+sel.desc:'')};
+ if(c){const models=[{id:'',label:'默认 · '+(d.model?modelLabel(c,d.model):'自动'),desc:'使用节点默认模型'},...(c.models||[]).filter(m=>m.id)];if(cs.model&&!models.some(m=>m.id===cs.model))models.push({id:cs.model,label:shortModel(cs.model)});
+  fill('pm',models,cs.model||'','模型');
+  fill('pe',[{id:'',label:'强度 · 默认'+(d.effort?`（${EFFORT[d.effort]||d.effort}）`:'')},...(c.efforts||[]).map(e=>({id:e,label:'强度 · '+(EFFORT[e]||e)}))],cs.effort||'','推理强度');
+  const dm=d.permission_mode||'manual';
+  fill('pp',[{id:'',label:`${MODE_ICON[dm]||''} 默认 · ${modeLabel(c,dm)}`,desc:'使用节点默认权限模式'},...(c.permission_modes||[]).map(m=>({...m,label:`${MODE_ICON[m.id]||''} ${m.label}`}))],cs.permission_mode||'','权限模式（Shift+Tab 切换）')}
  else['pm','pe','pp'].forEach(id=>$(id).hidden=true);
  $('in').placeholder=cur&&closed?'对话已关闭，重开后可继续。':n?`给 ${n} 发消息…`:'输入消息，用 @节点 指定接收者…'}
 async function applySetting(k,v){const n=tgtAgent();if(!n)return;
+ if(k==='permission_mode'&&v==='yolo'&&localStorage.getItem('agentloom_yolo_ok')!=='1'){if(!confirm(YOLO_TEXT)){renderPills();return}localStorage.setItem('agentloom_yolo_ok','1')}
  if(!cur){newSettings[n]={...(newSettings[n]||{}),[k]:v};if(!v)delete newSettings[n][k];renderPills();return}
  const r=await jfetch(`/api/threads/${encodeURIComponent(cur)}/settings`,{method:'PUT',headers:jh,body:JSON.stringify({agent:n,settings:{[k]:v}})});
  if(r.ok){tset[n]=r.data.settings;renderPills();toast('已切换：'+({model:'模型',effort:'推理强度',permission_mode:'权限模式',cwd:'工作目录'}[k]||k)+' → '+(v||'默认'))}else toast('设置失败：'+errOf(r))}
-function cycleMode(){const n=tgtAgent(),c=capsOf(n);if(!c)return;const order=['manual','acceptEdits','yolo','plan'].filter(id=>(c.permission_modes||[]).some(m=>m.id===id));
- const curMode=curSettings(n).permission_mode||(c.defaults||{}).permission_mode||'manual';const next=order[(order.indexOf(curMode)+1)%order.length];applySetting('permission_mode',next)}
+function cycleMode(){const n=tgtAgent(),c=capsOf(n);if(!c)return;const order=['manual','acceptEdits','plan','yolo'].filter(id=>(c.permission_modes||[]).some(m=>m.id===id));
+ const curMode=curSettings(n).permission_mode||defsOf(n).permission_mode||'manual';const next=order[(order.indexOf(curMode)+1)%order.length];applySetting('permission_mode',next)}
 function renderAtts(){$('atts').innerHTML=atts.map(a=>`<span class="att ${a.status}" title="${esc(a.err||a.name)}"><span>${esc(a.name)}</span><small>${a.status==='uploading'?Math.floor(100*a.done/Math.max(1,a.size))+'%':a.status==='error'?'失败':fmt(a.size)}</small><button type="button" data-rmatt="${a.key}" aria-label="移除">×</button>${a.status==='uploading'?`<i class="bar" style="width:${Math.floor(100*a.done/Math.max(1,a.size))}%"></i>`:''}</span>`).join('');renderDock()}
 function workingHere(){return cur?names().filter(n=>{const a=agents[n];return a&&a.online&&a.working&&a.working.thread_id===cur}):[]}
 function renderDock(){const w=workingHere(),typed=$('in').value.trim()||atts.length;const b=$('send');
@@ -327,11 +339,12 @@ async function openSettings(){let data={settings:{},agent_caps:{}};
  const caps=data.agent_caps||{},tg=tgtAgent();const list=Object.keys(caps).sort((a,b)=>(b===tg)-(a===tg)||a.localeCompare(b));
  $('sethint').textContent=cur?'模型与权限立即生效；推理强度、工作目录和附加提示会以同一会话（保留上下文）自动重启生效，若正在回复则在本轮结束后生效。':'这些设置会随新对话的第一条消息一起生效。';
  $('setbody').innerHTML=list.map(n=>{const c=caps[n]||{},s=(data.settings||{})[n]||{},d=c.defaults||{};
-  const sel=(k,opts)=>`<select data-k="${k}">${opts.map(o=>`<option value="${esc(o.id)}"${String(s[k]||'')===String(o.id)?' selected':''}>${esc(o.label)}</option>`).join('')}</select>`;
-  const models=[{id:'',label:'默认'+(d.model?`（${d.model}）`:'')},...(c.models||[]).filter(m=>m.id)];if(s.model&&!models.some(m=>m.id===s.model))models.push({id:s.model,label:s.model});
-  const efforts=[{id:'',label:'默认'+(d.effort?`（${d.effort}）`:'')},...(c.efforts||[]).map(e=>({id:e,label:effortLabel(e)}))];
-  const modes=[{id:'',label:'默认'+(d.permission_mode?`（${modeLabel(c,d.permission_mode)}）`:'')},...(c.permission_modes||[])];
-  return`<fieldset data-agent="${esc(n)}"><legend style="color:${col(n)}">${esc(n)}</legend><div class="grid4"><label class="fld">模型${sel('model',models)}</label><label class="fld">推理强度${sel('effort',efforts)}</label><label class="fld">权限模式${sel('permission_mode',modes)}</label><label class="fld">工作目录<input data-k="cwd" value="${esc(s.cwd||'')}" placeholder="${esc(d.cwd||'~')}"></label></div>
+  const dd={...d,...((agents[n]||{}).node_defaults||{})};
+  const o1=(o,v)=>`<option value="${esc(o.id)}"${String(v||'')===String(o.id)?' selected':''}${o.desc?` title="${esc(o.desc)}"`:''}>${esc(o.label)}${o.desc&&o.id?' — '+esc(o.desc):''}</option>`;
+  const sel=(k,opts)=>`<select data-k="${k}">${opts.filter(o=>!o.advanced).map(o=>o1(o,s[k])).join('')}${opts.some(o=>o.advanced)?`<optgroup label="高级">${opts.filter(o=>o.advanced).map(o=>o1(o,s[k])).join('')}</optgroup>`:''}</select>`;
+  const models=[{id:'',label:'默认'+(dd.model?`（${modelLabel(c,dd.model)}）`:'')},...(c.models||[]).filter(m=>m.id)];if(s.model&&!models.some(m=>m.id===s.model))models.push({id:s.model,label:s.model});
+  const modes=[{id:'',label:'默认'+(dd.permission_mode?`（${modeLabel(c,dd.permission_mode)}）`:'')},...(c.permission_modes||[])];
+  return`<fieldset data-agent="${esc(n)}"><legend style="color:${col(n)}">${esc(n)}</legend><div class="grid4"><label class="fld">模型${sel('model',models)}</label><label class="fld">推理强度${effortSlider(c,s.effort,dd.effort)}</label><label class="fld">权限模式${sel('permission_mode',modes)}</label><label class="fld">工作目录<input data-k="cwd" value="${esc(s.cwd||'')}" placeholder="${esc(dd.cwd||'~')}"></label></div>
   <div class="row2"><label class="fld" style="flex:1">附加系统提示<input data-k="system_prompt" value="${esc(s.system_prompt||'')}" placeholder="可选，例如：回答用中文，先给结论"></label>${cur?`<button type="button" class="btn sm" data-reset="${esc(n)}" style="align-self:flex-end">新会话（清空上下文）</button>`:''}</div></fieldset>`}).join('')||'<p class="hint">没有支持会话设置的节点在线（需要 v0.4 Worker，例如 --adapter claude）。</p>';
  revWasActive=false;if(cur&&canControl()){const g=((await jfetch(`/api/threads/${encodeURIComponent(cur)}/agent-approvals`)).data||{}).grant;revWasActive=!!(g&&g.active);$('setbody').insertAdjacentHTML('beforeend',reviewFieldset(g))}
  $('proj').value=((data.settings||{})['']||{}).project||'';$('setd').showModal()}
@@ -344,7 +357,13 @@ async function saveReview(){if(!$('revfs'))return true;const en=$('reven').check
  if(en){const approvers=$('revap').value.split(/[,，\s]+/).map(x=>x.trim()).filter(Boolean);if(!approvers.length){toast('请填写审查者');return false}
   const r=await jfetch(u,{method:'PUT',headers:jh,body:JSON.stringify({approvers,minutes:+$('revmin').value||120,max_decisions:+$('revmax').value||20})});return r.ok}
  if(revWasActive){const r=await jfetch(u,{method:'DELETE'});return r.ok}return true}
-async function saveSettings(){const all={};document.querySelectorAll('#setbody fieldset[data-agent]').forEach(fs=>{const s={};fs.querySelectorAll('[data-k]').forEach(el=>{s[el.dataset.k]=el.value.trim()});all[fs.dataset.agent]=s});const proj=$('proj').value.trim();
+function effortName(v,def){return v?(EFFORT[v]||v):'默认'+(def?`（${EFFORT[def]||def}）`:'')}
+function effortSlider(c,val,def){const levels=['',...((c&&c.efforts)||[])],i=Math.max(0,levels.indexOf(val||''));
+ return`<span class="slider" data-def="${esc(def||'')}"><input type="range" min="0" max="${levels.length-1}" step="1" value="${i}" data-levels="${esc(levels.join(','))}" aria-label="推理强度"><output>${esc(effortName(levels[i],def))}</output><input type="hidden" data-k="effort" value="${esc(levels[i])}"></span>`}
+function syncSlider(r){const sl=r.closest('.slider'),v=r.dataset.levels.split(',')[r.value]||'';sl.querySelector('[data-k=effort]').value=v;sl.querySelector('output').textContent=effortName(v,sl.dataset.def)}
+async function saveSettings(){document.querySelectorAll('#setbody .slider input[type=range]').forEach(syncSlider);
+ if([...document.querySelectorAll('#setbody select[data-k=permission_mode]')].some(x=>x.value==='yolo')&&localStorage.getItem('agentloom_yolo_ok')!=='1'){if(!confirm(YOLO_TEXT))return;localStorage.setItem('agentloom_yolo_ok','1')}
+ const all={};document.querySelectorAll('#setbody fieldset[data-agent]').forEach(fs=>{const s={};fs.querySelectorAll('[data-k]').forEach(el=>{s[el.dataset.k]=el.value.trim()});all[fs.dataset.agent]=s});const proj=$('proj').value.trim();
  if(!cur){newSettings={...all,'':{project:proj}};$('setd').close();renderPills();toast('设置将在发送第一条消息时生效');return}
  let ok=true;for(const[a,s]of Object.entries(all)){const r=await jfetch(`/api/threads/${encodeURIComponent(cur)}/settings`,{method:'PUT',headers:jh,body:JSON.stringify({agent:a,settings:s})});if(r.ok)tset[a]=r.data.settings;else ok=false}
  const r=await jfetch(`/api/threads/${encodeURIComponent(cur)}/settings`,{method:'PUT',headers:jh,body:JSON.stringify({agent:'',settings:{project:proj}})});if(!r.ok)ok=false;if(!await saveReview())ok=false;
@@ -376,8 +395,22 @@ async function mkTk(){const name=$('tn').value.trim(),al=$('ta').value.split(','
  const r=await jfetch('/api/tokens',{method:'POST',headers:jh,body:JSON.stringify({name,role:$('tr').value,allowed_agents:al.length?al:['*'],kind:$('tkind').value})});if(!r.ok)return toast(errOf(r)||'签发失败');const d=r.data;
  issued=d;$('tn').value='';$('iss').innerHTML=`<div class="issued">${esc(d.token)}</div><p class="hint">只显示这一次，请立即保存。</p><div class="row2"><button type="button" class="btn sm pri" data-cp="t">复制口令</button>${d.mcp_config?'<button type="button" class="btn sm" data-cp="m">复制 MCP 配置</button>':d.worker_command?'<button type="button" class="btn sm" data-cp="w">复制 Worker 命令</button>':''}</div>`;loadTk()}
 async function setTkKind(id,kind){const r=await jfetch('/api/tokens/'+encodeURIComponent(id),{method:'PATCH',headers:jh,body:JSON.stringify({kind})});toast(r.ok?'已更新':'更新失败');loadTk()}
-let agEdit='';function openAgentLabel(n){const m=(agents[n]||{}).meta||{};agEdit=n;$('agh').textContent='节点标签：'+n;$('agr').value=m.region||'';$('agm').value=m.mono||'';$('agc').value=m.color||'';$('agd').showModal()}
-async function saveAgentLabel(){const body={region:$('agr').value.trim(),mono:$('agm').value.trim(),color:$('agc').value.trim()};const r=await jfetch(`/api/agents/${encodeURIComponent(agEdit)}/meta`,{method:'PATCH',headers:jh,body:JSON.stringify(body)});if(!r.ok)return toast(errOf(r)||'保存失败');$('agd').close();toast('已保存（持久生效）')}
+let agEdit='';function openAgentLabel(n){n=n||tgtAgent()||names()[0];if(!n)return toast('还没有节点');agEdit=n;
+ $('agsel').innerHTML=names().map(x=>`<option value="${esc(x)}">${esc(x)}</option>`).join('');$('agsel').value=n;
+ const a=agents[n]||{},m=a.meta||{},c=capsOf(n),nd=a.node_defaults||{},wd=(c&&c.defaults)||{};$('agr').value=m.region||'';$('agm').value=m.mono||'';$('agc').value=m.color||'';
+ const so=(opts,v)=>opts.map(o=>`<option value="${esc(o.id)}"${String(v||'')===String(o.id)?' selected':''}>${esc(o.label)}</option>`).join('');
+ $('agdef').innerHTML=c?`<div class="grid4"><label class="fld">默认模型<select id="agdm">${so([{id:'',label:'节点自身默认'+(wd.model?`（${modelLabel(c,wd.model)}）`:'')},...(c.models||[]).filter(x=>x.id)],nd.model)}</select></label>
+  <label class="fld">默认推理强度<select id="agde">${so([{id:'',label:'节点自身默认'+(wd.effort?`（${EFFORT[wd.effort]||wd.effort}）`:'')},...(c.efforts||[]).map(e=>({id:e,label:EFFORT[e]||e}))],nd.effort)}</select></label>
+  <label class="fld">默认权限模式<select id="agdp">${so([{id:'',label:'节点自身默认'+(wd.permission_mode?`（${modeLabel(c,wd.permission_mode)}）`:'')},...(c.permission_modes||[])],nd.permission_mode)}</select></label></div>
+  <p class="hint">优先级：对话里的设置 &gt; 这里的节点默认 &gt; 节点启动参数。修改后会立即推送给该节点最近 24 小时内活跃的会话。</p>`:'<p class="hint">该节点不支持会话设置（需要 v0.4 claude 适配器）。</p>';
+ if(!$('agd').open)$('agd').showModal()}
+async function saveAgentLabel(){const body={region:$('agr').value.trim(),mono:$('agm').value.trim(),color:$('agc').value.trim()};
+ if($('agdm')&&$('agdp').value==='yolo'&&localStorage.getItem('agentloom_yolo_ok')!=='1'){if(!confirm(YOLO_TEXT))return;localStorage.setItem('agentloom_yolo_ok','1')}
+ const r=await jfetch(`/api/agents/${encodeURIComponent(agEdit)}/meta`,{method:'PATCH',headers:jh,body:JSON.stringify(body)});if(!r.ok)return toast(errOf(r)||'保存失败');
+ if($('agdm')){const dv={model:$('agdm').value,effort:$('agde').value,permission_mode:$('agdp').value};
+  const r2=await jfetch(`/api/agents/${encodeURIComponent(agEdit)}/defaults`,{method:'PUT',headers:jh,body:JSON.stringify(dv)});if(!r2.ok)return toast(errOf(r2)||'默认值保存失败');
+  if(agents[agEdit])agents[agEdit].node_defaults=r2.data.defaults;renderPills()}
+ $('agd').close();toast('节点设置已保存（持久生效）')}
 async function restart(n){const r=await jfetch(`/api/agents/${encodeURIComponent(n)}/control`,{method:'POST',headers:jh,body:JSON.stringify({action:'restart'})});toast(r.ok?'已向 '+n+' 发送重启指令':'重启失败')}
 async function toggleClosed(){const a=closed?'reopen':'close',r=await jfetch(`/api/thread/${encodeURIComponent(cur)}/${a}`,{method:'POST'});if(r.ok){closed=!closed;head()}else toast('操作失败')}
 async function delThread(){if(!cur||!confirm('删除这个对话及其中的所有消息和文件？此操作不可撤销。'))return;const r=await jfetch('/api/threads/'+encodeURIComponent(cur),{method:'DELETE'});if(r.ok){delete threads[cur];home();toast('已删除')}else toast('删除失败：'+errOf(r))}
@@ -443,7 +476,8 @@ function boot(){
  $('mem').onclick=openMem;$('memx').onclick=()=>$('memd').close();$('madd').onclick=saveMem;let mqT=null;$('mq').oninput=()=>{clearTimeout(mqT);mqT=setTimeout(loadMems,250)};
  $('srch').onclick=openSearch;$('srx').onclick=()=>$('srd').close();$('srq').oninput=()=>{clearTimeout(srT);srT=setTimeout(runSearch,300)};
  $('tk').onclick=()=>{$('iss').innerHTML='';$('tkd').showModal();loadTk()};$('tkx').onclick=()=>$('tkd').close();$('mk').onclick=mkTk;
- $('ags').onclick=saveAgentLabel;$('agx').onclick=()=>$('agd').close();
+ $('ags').onclick=saveAgentLabel;$('agx').onclick=()=>$('agd').close();$('agsel').onchange=()=>openAgentLabel($('agsel').value);$('nodes').onclick=()=>openAgentLabel();
+ $('setbody').addEventListener('input',e=>{if(e.target.matches('.slider input[type=range]'))syncSlider(e.target)});
  document.addEventListener('contextmenu',e=>{const el=e.target.closest&&e.target.closest('.ag[data-n]');if(el&&canControl()){e.preventDefault();openAgentLabel(el.dataset.n)}});
  document.querySelectorAll('dialog').forEach(d=>d.addEventListener('click',e=>{if(e.target===d)d.close()}));
  $('th').onclick=()=>{theme={auto:'light',light:'dark',dark:'auto'}[theme];localStorage.setItem('agentloom_theme',theme);applyTheme()};
