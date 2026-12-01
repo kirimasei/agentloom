@@ -1,0 +1,193 @@
+// DOM-level smoke test for the web console (needs `npm install jsdom`; run with node).
+// Usage: node tests/ui_dom_harness.mjs path/to/index.html
+import fs from 'node:fs';
+import { JSDOM, VirtualConsole } from 'jsdom';
+
+const htmlPath = process.argv[2] || new URL('../src/agentloom/hub/static/index.html', import.meta.url).pathname;
+const html = fs.readFileSync(htmlPath, 'utf-8');
+const errors = [];
+const calls = [];
+const sent = [];
+let sock = null;
+
+const TID = 'thread-1-abc';
+const caps = {
+  models: [{ id: '', label: '默认' }, { id: 'opus', label: 'Opus' }, { id: 'haiku', label: 'Haiku' }],
+  efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+  permission_modes: [{ id: 'manual', label: '每次询问' }, { id: 'yolo', label: '全部放行' }],
+  features: ['stream_events', 'approvals', 'interrupt', 'sessions', 'settings', 'cwd'],
+  defaults: { model: '', effort: 'high', permission_mode: 'manual', cwd: '~' },
+};
+const agents = {
+  cc: { online: true, last_seen: 0, last_seen_ago: 1, total_replies: 3, total_messages: 3, can_reply: true,
+    meta: { backend: 'claude-code', adapter_caps: caps, protocol: 4 }, working: null,
+    usage: { windows: { five_hour: { utilization: 0.26 }, seven_day: { utilization: 0.07 } } } },
+  hermes: { online: false, last_seen: 0, last_seen_ago: 99, total_replies: 0, total_messages: 0, can_reply: true, meta: {}, working: null },
+};
+const thread = { id: TID, topic: '测试对话 <b>x</b>', participants: ['me', 'cc'], round_count: 3, max_rounds: 0, is_closed: false,
+  created_at: new Date().toISOString(), last_activity: new Date().toISOString(), message_count: 3,
+  last_message: { sender: 'cc', role: 'agent', preview: 'done', timestamp: new Date().toISOString() } };
+const messages = [
+  { id: '1', sender: 'me', role: 'human', content: '@cc hello <script>alert(1)</script>', mentions: ['cc'], timestamp: new Date().toISOString() },
+  { id: '2', sender: 'system', role: 'system', content: '[附件] me 上传了 a.txt', mentions: [], timestamp: new Date().toISOString() },
+  { id: '3', sender: 'cc', role: 'agent', content: '## Result\n\n```bash\nls\n```\n| a | b |\n|---|---|\n| 1 | 2 |', mentions: [], timestamp: new Date().toISOString(),
+    meta: { model: 'claude-opus-5-5', effort: 'high', duration_ms: 4200, cost_usd: 0.0123, usage: { output_tokens: 1234 }, ok: true,
+      timeline: [{ type: 'text', text: 'checking' }, { type: 'tool', id: 't1', name: 'Bash', input: '{"command":"ls -la"}', ok: true, output: 'a\nb' },
+        { type: 'tool', id: 't2', name: 'Edit', input: '{"file_path":"/x.py","old_string":"a","new_string":"b"}', ok: false, output: 'err' }] } },
+];
+
+function route(url, opts = {}) {
+  const u = new URL(url, 'http://127.0.0.1:3100');
+  const m = opts.method || 'GET';
+  calls.push(`${m} ${u.pathname}${u.search}`);
+  const p = u.pathname;
+  if (p === '/api/auth/whoami') return { ok: true, name: 'admin', role: 'admin', allowed_agents: ['*'], can_control: true, token_id: 'root-admin' };
+  if (p === '/api/threads') return { [TID]: thread };
+  if (p === '/api/approvals') return { approvals: [] };
+  if (p === '/api/agents') return agents;
+  if (p === '/api/config') return { version: '0.4.0', max_rounds: 0, max_artifact_mb: 4096, upload_chunk_mb: 8 };
+  if (p === `/api/threads/${TID}` && m === 'GET') return { ...thread, messages, artifacts: [{ id: 'art_1_abcdef12', filename: 'a.txt' }], has_more: false, settings: { cc: { model: 'opus' } } };
+  if (p === `/api/threads/${TID}/settings` && m === 'GET') return { thread_id: TID, settings: { cc: { model: 'opus' }, '': { project: 'demo' } }, agent_caps: { cc: caps } };
+  if (p === `/api/threads/${TID}/settings` && m === 'PUT') return { ok: true, settings: JSON.parse(opts.body).settings };
+  if (p === `/api/threads/${TID}/interrupt`) return { ok: true, agents: ['cc'] };
+  if (p === '/api/artifacts') return { artifacts: [{ id: 'art_1_abcdef12', filename: '<i>a</i>.txt', size_bytes: 2048, uploader: 'me', created_at: new Date().toISOString(), content_type: 'text/plain' }] };
+  if (p === '/api/memories' && m === 'GET') return { memories: [{ id: 'mem_1', scope: 'global', title: 'tz', content: 'UTC+8 <b>', created_by: 'me', updated_at: new Date().toISOString() }] };
+  if (p === '/api/memories' && m === 'POST') return { ok: true, memory: {} };
+  if (p === '/api/search') return { results: [{ thread_id: TID, topic: 'x', sender: 'cc', content: 'found <it>', timestamp: new Date().toISOString() }] };
+  if (p === '/api/uploads' && m === 'POST') return { upload_id: 'up_1', received: 0, chunk_size: 4 };
+  if (p.startsWith('/api/uploads/up_1') && m === 'PUT') return { received: Number(u.searchParams.get('offset')) + 4 > 10 ? 10 : Number(u.searchParams.get('offset')) + 4 };
+  if (p === '/api/uploads/up_1/complete') return { ok: true, artifact: { id: 'art_9_aaaaaaaa', filename: 'f.txt', size_bytes: 10 } };
+  if (p.startsWith('/api/approvals/') && p.endsWith('/decide')) return { ok: true, approval: { id: 'apr_1', status: 'approved' } };
+  return { ok: true };
+}
+
+const vc = new VirtualConsole();
+vc.on('jsdomError', e => errors.push('jsdomError: ' + (e.stack || e.message)));
+vc.on('error', e => errors.push('console.error: ' + e));
+
+const dom = new JSDOM(html, {
+  url: 'http://127.0.0.1:3100/', runScripts: 'dangerously', pretendToBeVisual: true, virtualConsole: vc,
+  beforeParse(w) {
+    w.localStorage.setItem('agentloom_token', 'tok');
+    w.fetch = async (url, opts = {}) => {
+      const body = route(url, opts);
+      return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body),
+        blob: async () => new w.Blob(['x']), arrayBuffer: async () => new ArrayBuffer(4) };
+    };
+    w.WebSocket = class { constructor() { sock = this; this.readyState = 1; setTimeout(() => this.onopen && this.onopen(), 5) }
+      send(d) { sent.push(JSON.parse(d)) } close() {} };
+    w.requestAnimationFrame = fn => setTimeout(fn, 0);
+    w.HTMLDialogElement.prototype.showModal = function () { this.open = true };
+    w.HTMLDialogElement.prototype.close = function () { this.open = false };
+    w.confirm = () => true;
+    w.URL.createObjectURL = () => 'blob:x';
+    w.addEventListener('error', e => errors.push('window.error: ' + (e.error && e.error.stack || e.message)));
+    w.addEventListener('unhandledrejection', e => errors.push('unhandled: ' + (e.reason && e.reason.stack || e.reason)));
+  },
+});
+const w = dom.window, d = w.document;
+const $ = id => d.getElementById(id);
+const tick = (ms = 30) => new Promise(r => setTimeout(r, ms));
+const push = obj => sock.onmessage({ data: JSON.stringify(obj) });
+const check = (cond, msg) => { if (!cond) errors.push('ASSERT: ' + msg) };
+
+await tick(200);
+check($('auth').hidden, 'auth screen hidden after login');
+push({ type: 'registered', principal: { name: 'admin', can_control: true, allowed_agents: ['*'] }, agents });
+await tick();
+check($('roster').textContent.includes('5h 26%'), 'usage shown on roster chip');
+check($('tl').querySelector('.ti'), 'thread listed');
+check(!$('tl').innerHTML.includes('<b>x</b>'), 'thread topic escaped');
+
+// open thread
+$('tl').querySelector('.ti').click();
+await tick(100);
+check($('feed').querySelectorAll('article.row').length === 2, 'two non-system messages rendered');
+check(!$('feed').innerHTML.includes('<script>alert'), 'message content escaped');
+check($('feed').querySelector('.md-table'), 'markdown table rendered');
+check($('feed').querySelector('[data-steps]'), 'timeline toggle rendered');
+$('feed').querySelector('[data-steps]').click();
+await tick();
+check(!$('feed').querySelector('.steps').hidden, 'timeline expands');
+check($('tgt').value === 'cc', 'default target = last agent in thread');
+check($('cfgsum').textContent.includes('opus'), 'settings summary shows model');
+
+// live run
+push({ type: 'agent_status', agent: 'cc', state: 'working', thread_id: TID, run_id: 'run_1', timestamp: new Date().toISOString() });
+for (const ev of [{ kind: 'session', session_id: 's' }, { kind: 'thinking_start' }, { kind: 'thinking', delta: 'hmm' }, { kind: 'text', delta: 'Let me ' }, { kind: 'text', delta: 'check' },
+  { kind: 'tool_pending', id: 'x1', name: 'Bash' }, { kind: 'tool_start', id: 'x1', name: 'Bash', input: { command: 'ls <x>' } },
+  { kind: 'tool_start', id: 'x2', name: 'TodoWrite', input: { todos: [{ content: 'a', status: 'completed' }, { content: 'b', status: 'in_progress' }] } },
+  { kind: 'notice', text: 'note <b>' }])
+  push({ type: 'run_event', agent: 'cc', thread_id: TID, run_id: 'run_1', event: ev });
+await tick(60);
+const live = $('feed').querySelector('.live');
+check(live, 'live card rendered');
+check(live && live.textContent.includes('Let me check'), 'streamed text in live card');
+check(live && live.querySelector('.tool.running'), 'running tool card');
+check(live && live.querySelector('.todo'), 'todo list rendered');
+check(!$('stop').hidden, 'stop button visible while working');
+push({ type: 'approval_created', approval: { id: 'apr_1', thread_id: TID, requester: 'cc', target_agent: 'cc', action: 'tool:Bash', summary: 'Bash: rm x', status: 'pending',
+  payload: { kind: 'tool', tool_name: 'Bash', input: { command: 'rm x' }, options: ['allow_once', 'allow_always', 'deny'], run_id: 'run_1' } } });
+await tick(60);
+const card = $('feed').querySelector('.live .apr');
+check(card && card.querySelectorAll('[data-d]').length === 3, 'inline approval card with 3 buttons');
+check(!$('dec').querySelector('.apr'), 'inline approval not duplicated in top bar');
+card && card.querySelector('[data-d="allow_always"]').click();
+await tick(60);
+check(calls.some(c => c.startsWith('POST /api/approvals/apr_1/decide')), 'decide called');
+push({ type: 'run_event', agent: 'cc', thread_id: TID, run_id: 'run_1', event: { kind: 'tool_end', id: 'x1', is_error: false, output: 'out' } });
+$('stop').click();
+await tick(60);
+check(calls.some(c => c.startsWith(`POST /api/threads/${TID}/interrupt`)), 'interrupt called');
+push({ type: 'broadcast', sender: 'cc', role: 'agent', content: 'final [已中断]', thread_id: TID, id: '4', timestamp: new Date().toISOString(), meta: { interrupted: true, ok: false } });
+push({ type: 'agent_status', agent: 'cc', state: 'idle', thread_id: TID });
+await tick(60);
+check(!$('feed').querySelector('.live'), 'live card removed after final reply');
+check($('feed').textContent.includes('已中断'), 'final message shows interrupted');
+
+// send with default target
+$('in').value = 'do the thing';
+$('in').dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+await tick();
+const lastSent = sent.filter(s => s.type === 'message').pop();
+check(lastSent && lastSent.content === '@cc do the thing' && lastSent.thread_id === TID, 'message auto-prefixed with target: ' + JSON.stringify(lastSent));
+
+// attachments: upload flow then send includes artifact reference
+const evalIn = code => w.eval(code);
+evalIn("addFiles([new File(['0123456789'], 'f.txt', {type:'text/plain'})])");
+await tick(200);
+check(calls.filter(c => c.startsWith('PUT /api/uploads/up_1')).length === 3, 'chunked upload in 3 parts: ' + calls.filter(c => c.startsWith('PUT')).join(','));
+check($('atts').textContent.includes('f.txt'), 'attachment chip shown');
+$('in').value = 'see file';
+$('send').click();
+await tick();
+const withFile = sent.filter(s => s.type === 'message').pop();
+check(withFile && withFile.content.includes('art_9_aaaaaaaa'), 'attachment reference appended');
+
+// dialogs
+$('setb').click(); await tick(60);
+check($('setd').open && $('setbody').querySelectorAll('select').length === 3, 'settings dialog with 3 selects');
+$('setbody').querySelector('[data-k="effort"]').value = 'max';
+$('setsave').click(); await tick(60);
+check(calls.some(c => c === `PUT /api/threads/${TID}/settings`), 'settings saved');
+$('filb').click(); await tick(60);
+check($('fild').open && $('fillist').querySelector('[data-pv]') && !$('fillist').querySelector('i'), 'files dialog lists escaped files');
+$('fillist').querySelector('[data-pv]').click(); await tick(60);
+check($('pvd').open, 'preview dialog opened');
+$('mem').click(); await tick(60);
+check($('memd').open && $('mlist').textContent.includes('UTC+8'), 'memory dialog lists memories');
+$('mcontent').value = 'new fact'; $('madd').click(); await tick(60);
+check(calls.some(c => c === 'POST /api/memories'), 'memory saved');
+$('srch').click(); $('srq').value = 'found'; $('srq').dispatchEvent(new w.Event('input')); await tick(400);
+check($('srlist').querySelector('[data-goto]'), 'search results listed');
+
+// new conversation: settings ride on first message
+$('new').click(); await tick();
+evalIn("newSettings={cc:{model:'haiku'}}");
+$('in').value = 'hi there'; $('send').click(); await tick();
+const first = sent.filter(s => s.type === 'message').pop();
+check(first && first.thread_id === null && first.settings && first.settings.cc.model === 'haiku', 'new thread carries settings: ' + JSON.stringify(first));
+
+if (errors.length) { console.error(errors.join('\n')); process.exit(1) }
+console.log('UI DOM HARNESS OK (' + calls.length + ' API calls)');
+process.exit(0);
