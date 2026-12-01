@@ -786,6 +786,17 @@ class HubDatabase:
         finally:
             conn.close()
 
+    def find_memory_by_title_sync(self, scope: str, title: str) -> Optional[dict]:
+        """Latest memory with exactly this scope + title (used to update instead of duplicating)."""
+        conn = self._connect()
+        try:
+            r = conn.execute(
+                "SELECT * FROM memories WHERE scope=? AND title=? ORDER BY updated_at DESC LIMIT 1", (scope, title)
+            ).fetchone()
+            return self._row_to_memory(r) if r else None
+        finally:
+            conn.close()
+
     def delete_memory_sync(self, mem_id: str) -> bool:
         conn = self._connect()
         try:

@@ -2242,22 +2242,44 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
             return
 
         if msg_type == "memory_save":
+            req_id = str(msg.get("request_id") or "")
+
+            async def _ack(**kw) -> None:
+                if req_id:
+                    await ws.send_text(json.dumps({"type": "memory_ack", "request_id": req_id, **kw}, ensure_ascii=False))
+
             content = str(msg.get("content") or "").strip()
             if not content:
+                await _ack(ok=False, error="内容为空")
                 return
             tid = msg.get("thread_id")
-            rec = {
-                "id": f"mem_{int(time.time())}_{secrets.token_hex(4)}",
-                "scope": normalize_memory_scope(str(msg.get("scope") or "global")),
-                "title": str(msg.get("title") or content.splitlines()[0])[:120],
-                "content": content[:50000],
-                "tags": [],
-                "created_by": agent_name,
-                "thread_id": tid,
-                "pinned": False,
-            }
-            mem = await state.db.run(state.db.insert_memory_sync, rec)
+            scope = normalize_memory_scope(str(msg.get("scope") or "global"))
+            title = str(msg.get("title") or content.splitlines()[0])[:120]
+            try:
+                existing = await state.db.run(state.db.find_memory_by_title_sync, scope, title)
+                if existing:
+                    # same scope + title: the newer statement replaces the older one (no duplicates)
+                    mem = await state.db.run(state.db.update_memory_sync, existing["id"], {"content": content[:50000]})
+                    updated = True
+                else:
+                    rec = {
+                        "id": f"mem_{int(time.time())}_{secrets.token_hex(4)}",
+                        "scope": scope,
+                        "title": title,
+                        "content": content[:50000],
+                        "tags": [],
+                        "created_by": agent_name,
+                        "thread_id": tid,
+                        "pinned": False,
+                    }
+                    mem = await state.db.run(state.db.insert_memory_sync, rec)
+                    updated = False
+            except Exception as exc:
+                log.exception("memory_save failed")
+                await _ack(ok=False, error=f"保存失败：{exc}")
+                return
             await state.send_to_humans({"type": "memory_updated", "memory": mem})
+            await _ack(ok=True, memory_id=(mem or {}).get("id"), updated=updated)
             return
 
         if msg_type == "agent_usage":

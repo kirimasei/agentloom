@@ -263,3 +263,30 @@ async def test_worker_agent_reviews_claude_tool_call(tmp_path):
             await wait_for(refused)
             await c.post(f"{hub.base}/api/approvals/{forced['id']}/decide", headers=H, json={"decision": "deny", "note": "不重启"})
         await dev.close()
+
+
+# ── memory writes are acknowledged; same scope + title updates in place ──
+@pytest.mark.asyncio
+async def test_memory_ack_and_update_in_place(tmp_path):
+    async with Hub(tmp_path) as hub:
+        bot = Scripted()
+        bot.replies = [
+            "ok\n[[MEMORY: agent:bot | 环境要点]]\nMemoryMax=8G\n[[/MEMORY]]",
+            "ok\n[[MEMORY: agent:bot | 环境要点]]\nMemoryMax=10.5G（已实测）\n[[/MEMORY]]\n[[MEMORY: global | 空]]\n\n[[/MEMORY]]",
+        ]
+        w = await hub.worker("bot", bot)
+        async with httpx.AsyncClient(timeout=30) as c:
+            r = await c.post(f"{hub.base}/api/send", headers=H, json={"sender": "me", "role": "human", "content": "@bot one", "wait_for_reply": True, "timeout": 20})
+            tid = r.json()["thread_id"]
+            assert "🧠 已记住（agent:bot）：环境要点" in r.json()["replies"][0]["content"]
+            r = await c.post(f"{hub.base}/api/send", headers=H, json={"sender": "me", "role": "human", "content": "@bot two", "thread_id": tid, "wait_for_reply": True, "timeout": 20})
+            second = r.json()["replies"][0]["content"]
+            assert "🧠 已更新（agent:bot）：环境要点" in second and "[[MEMORY" not in second
+            mems = (await c.get(f"{hub.base}/api/memories?scope=agent:bot", headers=H)).json()["memories"]
+            assert len(mems) == 1 and "10.5G" in mems[0]["content"]
+
+            # no hub ack (socket gone) -> the receipt must not claim success
+            await w.ws.close()
+            await asyncio.sleep(0.3)
+            out = await w._process_memory_directives("x\n[[MEMORY: global | t]]\nfact\n[[/MEMORY]]", tid)
+            assert "⚠️ 记忆未保存（global）：t" in out

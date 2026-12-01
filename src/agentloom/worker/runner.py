@@ -37,8 +37,8 @@ from agentloom.protocol import (
     extract_memory_directives,
     extract_mentions,
     format_pending_approvals,
+    replace_memory_directives,
     sanitize_artifact_filename,
-    strip_memory_directives,
     to_http_url,
     to_ws_url,
 )
@@ -212,6 +212,7 @@ class WorkerRunner:
         self._active: dict[str, asyncio.Task] = {}
         self._cancel_requested: set[str] = set()
         self._pending_approvals: dict[str, asyncio.Future] = {}
+        self._memory_acks: dict[str, asyncio.Future] = {}
         self._pending_approval_frames: dict[str, dict] = {}
         self._approval_ids: dict[str, str] = {}
         self._last_usage_sent = 0.0
@@ -422,6 +423,10 @@ class WorkerRunner:
                         self._approval_ids[req_id] = apr_id
                 elif msg_type == "approval_decision":
                     fut = self._pending_approvals.get(msg.get("request_id") or "")
+                    if fut and not fut.done():
+                        fut.set_result(msg)
+                elif msg_type == "memory_ack":
+                    fut = self._memory_acks.get(msg.get("request_id") or "")
                     if fut and not fut.done():
                         fut.set_result(msg)
                 elif msg_type == "approval_decide_result":
@@ -698,12 +703,31 @@ class WorkerRunner:
         return "".join(parts)
 
     async def _process_memory_directives(self, reply: str, thread_id: str) -> str:
+        """Save [[MEMORY]] blocks and only claim success once the hub acknowledged the write."""
         items = extract_memory_directives(reply)
         if not items:
             return reply
+        receipts: list[str] = []
+        loop = asyncio.get_running_loop()
         for item in items:
-            await self.send_json({"type": "memory_save", "thread_id": thread_id, **item})
-        return strip_memory_directives(reply)
+            req_id = f"mem_{secrets.token_hex(5)}"
+            fut: asyncio.Future = loop.create_future()
+            self._memory_acks[req_id] = fut
+            ack: Optional[dict] = None
+            try:
+                sent = await self.send_json({"type": "memory_save", "thread_id": thread_id, "request_id": req_id, **item})
+                if sent:
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        ack = await asyncio.wait_for(fut, timeout=10)
+            finally:
+                self._memory_acks.pop(req_id, None)
+            if ack and ack.get("ok"):
+                verb = "已更新" if ack.get("updated") else "已记住"
+                receipts.append(f"🧠 {verb}（{item['scope']}）：{item['title']}")
+            else:
+                why = (ack or {}).get("error") or ("Hub 未确认" if sent else "连接已断开")
+                receipts.append(f"⚠️ 记忆未保存（{item['scope']}）：{item['title']} — {why}")
+        return replace_memory_directives(reply, receipts)
 
     async def _upload_text(self, text: str, filename: str, thread_id: str) -> Optional[dict]:
         fd, path = tempfile.mkstemp(prefix="agentloom-reply-", suffix=".md")

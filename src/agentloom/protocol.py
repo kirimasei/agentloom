@@ -144,6 +144,24 @@ def extract_memory_directives(content: str) -> list[dict]:
     return items
 
 
+def replace_memory_directives(content: str, receipts: list[str]) -> str:
+    """Replace memory blocks (outside code fences), in order, with per-item receipts.
+
+    ``receipts`` lines up with :func:`extract_memory_directives` (blocks with an empty body are dropped).
+    """
+    parts = _split_code(content)
+    it = iter(receipts)
+
+    def _sub(m: re.Match) -> str:
+        if not (m.group(3) or "").strip():
+            return ""
+        return next(it, None) or f"🧠 已记住（{normalize_memory_scope(m.group(1))}）"
+
+    for idx in range(0, len(parts), 2):
+        parts[idx] = MEMORY_BLOCK_PATTERN.sub(_sub, parts[idx])
+    return "".join(parts)
+
+
 def strip_memory_directives(content: str) -> str:
     """Replace memory blocks (outside code fences) with a short receipt line."""
     parts = _split_code(content)
