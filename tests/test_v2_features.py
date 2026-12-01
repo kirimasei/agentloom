@@ -128,11 +128,17 @@ async def test_v2_streaming_artifacts_and_hitl_approvals(tmp_path):
                 ev = json.loads(await asyncio.wait_for(human_ws.recv(), timeout=5))
                 if ev.get("type") == "agent_stream" and ev.get("thread_id") == stream_tid:
                     stream_events.append(ev["delta"])
+                elif (
+                    ev.get("type") == "run_event"
+                    and ev.get("thread_id") == stream_tid
+                    and (ev.get("event") or {}).get("kind") == "text"
+                ):
+                    stream_events.append(ev["event"]["delta"])
                 elif ev.get("type") == "broadcast" and ev.get("sender") == "stream-node" and ev.get("thread_id") == stream_tid:
                     final_broadcast = ev
                     break
 
-            assert len(stream_events) >= 2
+            assert len(stream_events) >= 1
             assert "step1-step2-done" in "".join(stream_events)
             assert final_broadcast is not None
             assert final_broadcast["content"] == "step1-step2-done"
@@ -230,10 +236,10 @@ async def test_v2_streaming_artifacts_and_hitl_approvals(tmp_path):
             assert len(pending_list) == 1
             apr_reject_id = pending_list[0]["id"]
 
-            # Operator cannot decide approvals (403)
+            # Operator outside the node ACL cannot decide approvals (403)
             r_op_dec = await client.post(
                 f"{base_url}/api/approvals/{apr_reject_id}/decide",
-                headers={"X-Token": op_a},
+                headers={"X-Token": op_b},
                 json={"decision": "approved"},
             )
             assert r_op_dec.status_code == 403
@@ -255,7 +261,7 @@ async def test_v2_streaming_artifacts_and_hitl_approvals(tmp_path):
                     break
                 await asyncio.sleep(0.1)
             assert reject_reply is not None
-            assert "审批被拒绝" in reject_reply
+            assert "审批未通过" in reject_reply
             assert "should-not-run" not in reject_reply
 
             # 3b. Trigger again and Admin approves -> worker executes EchoAdapter

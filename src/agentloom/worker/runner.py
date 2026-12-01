@@ -1,12 +1,19 @@
-"""Unified outbound WebSocket WorkerRunner for AgentLoom with streaming and HITL approval gates."""
+"""Outbound WebSocket WorkerRunner for AgentLoom.
+
+Protocol v4 additions over v3:
+* structured ``run_event`` stream (text / thinking deltas, tool cards, notices)
+* tool approvals with allow once / always allow / deny, ``approval_cancel``
+* ``run_cancel`` (interrupt), ``settings_update``, ``session_reset``
+* replies carry ``meta`` (model, usage, cost, duration, tool timeline)
+* no reply truncation: oversized replies are uploaded as an artifact
+* ``[[MEMORY: scope | title]] … [[/MEMORY]]`` blocks are saved to the hub memory store
+"""
 
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
+import json
 import logging
-import mimetypes
 import os
 import re
 import secrets
@@ -23,15 +30,111 @@ from agentloom.protocol import (
     ARTIFACT_ID_PATTERN,
     ARTIFACT_UPLOAD_PATTERN,
     extract_artifact_upload_directives,
+    extract_memory_directives,
     extract_mentions,
-    is_sensitive_artifact_path,
     sanitize_artifact_filename,
+    strip_memory_directives,
     to_http_url,
     to_ws_url,
 )
-from agentloom.worker.adapters import BaseAdapter
+from agentloom.transfer import TransferError, download_artifact_async, upload_file_async
+from agentloom.worker.adapters import BaseAdapter, RunContext, RunResult
 
 log = logging.getLogger("agentloom.worker")
+
+PROTOCOL_VERSION = 4
+DELTA_FLUSH_CHARS = 96
+DELTA_FLUSH_SECONDS = 0.08
+HISTORY_CHAR_BUDGET = 24000
+META_MAX_BYTES = 200_000
+
+
+class _RunEmitter:
+    """Batches text/thinking deltas and forwards structured run events to the hub."""
+
+    def __init__(self, runner: "WorkerRunner", run_id: str, thread_id: str, stream_id: str):
+        self.runner = runner
+        self.run_id = run_id
+        self.thread_id = thread_id
+        self.stream_id = stream_id
+        self.seq = 0
+        self.legacy_seq = 0
+        self.kind: Optional[str] = None
+        self.buf: list[str] = []
+        self.buf_len = 0
+        self.last_flush = time.monotonic()
+        self.text_parts: list[str] = []
+        self._ticker = asyncio.create_task(self._tick())
+
+    async def _tick(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(0.15)
+                if self.buf and time.monotonic() - self.last_flush >= DELTA_FLUSH_SECONDS:
+                    await self.flush()
+        except asyncio.CancelledError:
+            pass
+
+    async def emit(self, event: dict) -> None:
+        kind = event.get("kind")
+        if kind in ("text", "thinking"):
+            delta = str(event.get("delta") or "")
+            if not delta:
+                return
+            if kind == "text":
+                self.text_parts.append(delta)
+            if self.kind not in (None, kind):
+                await self.flush()
+            self.kind = kind
+            self.buf.append(delta)
+            self.buf_len += len(delta)
+            if self.buf_len >= DELTA_FLUSH_CHARS or time.monotonic() - self.last_flush >= DELTA_FLUSH_SECONDS:
+                await self.flush()
+            return
+        await self.flush()
+        await self._send(event)
+
+    async def flush(self) -> None:
+        if not self.buf:
+            return
+        delta = "".join(self.buf)
+        kind = self.kind
+        self.buf = []
+        self.buf_len = 0
+        self.kind = None
+        self.last_flush = time.monotonic()
+        await self._send({"kind": kind, "delta": delta})
+        if kind == "text":
+            self.legacy_seq += 1
+            await self.runner.send_json(
+                {
+                    "type": "stream_chunk",
+                    "stream_id": self.stream_id,
+                    "thread_id": self.thread_id,
+                    "delta": delta,
+                    "seq": self.legacy_seq,
+                }
+            )
+
+    async def _send(self, event: dict) -> None:
+        self.seq += 1
+        await self.runner.send_json(
+            {
+                "type": "run_event",
+                "run_id": self.run_id,
+                "thread_id": self.thread_id,
+                "stream_id": self.stream_id,
+                "seq": self.seq,
+                "event": event,
+            }
+        )
+
+    async def close(self) -> None:
+        self._ticker.cancel()
+        await self.flush()
+
+    def streamed_text(self) -> str:
+        return "".join(self.text_parts)
 
 
 class WorkerRunner:
@@ -48,14 +151,16 @@ class WorkerRunner:
         mono: str = "",
         capabilities: Optional[list[str]] = None,
         approval_patterns: Optional[list[str]] = None,
-        approval_timeout: int = 180,
-        timeout: int = 300,
-        max_concurrent: int = 1,
+        approval_timeout: int = 1800,
+        timeout: int = 0,
+        max_concurrent: int = 2,
         dry_run: bool = False,
         verbose: bool = False,
-        max_artifact_mb: int = 10,
+        max_artifact_mb: int = 2048,
         artifact_inbox_dir: Optional[str] = None,
         auto_download_artifacts: bool = True,
+        auto_download_recent: int = 10,
+        max_inline_reply: int = 200_000,
     ):
         self.name = name.strip()
         self.server_url = to_ws_url(server_url)
@@ -67,8 +172,8 @@ class WorkerRunner:
         self.mono = mono.strip()[:2].upper()
         self.capabilities = [c.strip() for c in (capabilities or []) if c.strip()]
         self.approval_patterns = [p.strip() for p in (approval_patterns or []) if p and p.strip()]
-        self.approval_timeout = approval_timeout
-        self.timeout = timeout
+        self.approval_timeout = max(0, int(approval_timeout or 0))
+        self.timeout = max(0, int(timeout or 0))
         self.dry_run = dry_run
         self.max_artifact_mb = max(1, int(max_artifact_mb))
         self.artifact_inbox_dir = (
@@ -77,6 +182,8 @@ class WorkerRunner:
             else os.path.join(tempfile.gettempdir(), "agentloom-inbox")
         )
         self.auto_download_artifacts = auto_download_artifacts
+        self.auto_download_recent = max(0, int(auto_download_recent))
+        self.max_inline_reply = max(8000, int(max_inline_reply))
 
         if verbose:
             logging.getLogger("agentloom").setLevel(logging.DEBUG)
@@ -86,9 +193,24 @@ class WorkerRunner:
         self._running = True
         self._was_replaced = False
         self._restart_requested = False
-        self.semaphore = asyncio.Semaphore(max_concurrent)
+        self.semaphore = asyncio.Semaphore(max(1, int(max_concurrent)))
+        self._thread_locks: dict[str, asyncio.Lock] = {}
+        self._active: dict[str, asyncio.Task] = {}
+        self._cancel_requested: set[str] = set()
         self._pending_approvals: dict[str, asyncio.Future] = {}
+        self._pending_approval_frames: dict[str, dict] = {}
         self._approval_ids: dict[str, str] = {}
+        self._last_usage_sent = 0.0
+        self._last_usage: Optional[dict] = None
+
+        # Wire the adapter back to us (sessions, approvals, usage, unsolicited output).
+        if hasattr(self.adapter, "node_name"):
+            self.adapter.node_name = self.name
+        if hasattr(self.adapter, "approver"):
+            self.adapter.approver = self.request_approval
+        if hasattr(self.adapter, "usage_handler"):
+            self.adapter.usage_handler = self._on_usage
+        self.adapter.set_unsolicited_handler(self._on_unsolicited)
 
     def stop(self) -> None:
         self._running = False
@@ -96,7 +218,9 @@ class WorkerRunner:
     def _build_meta(self) -> dict:
         meta = self.adapter.build_meta()
         meta["version"] = __version__
+        meta["protocol"] = PROTOCOL_VERSION
         meta["artifact_bridge"] = True
+        meta["adapter_caps"] = self.adapter.capabilities()
         if self.region:
             meta["region"] = self.region
         if self.color:
@@ -120,6 +244,7 @@ class WorkerRunner:
                     return pat
         return None
 
+    # ── connection ────────────────────────────────────────────────────
     async def connect(self, register_signals: bool = True) -> None:
         if register_signals:
             for sig in (signal.SIGINT, signal.SIGTERM):
@@ -129,86 +254,87 @@ class WorkerRunner:
                     pass
 
         backoff = 1
-        while self._running:
-            heartbeat_task = None
-            self._was_replaced = False
-            try:
-                log.info(f"Connecting to {self.server_url} as '{self.name}' ({self.adapter.adapter_name})...")
-                async with websockets.connect(
-                    self.server_url,
-                    ping_interval=30,
-                    ping_timeout=20,
-                    max_size=10 * 1024 * 1024,
-                ) as ws:
-                    self.ws = ws
-                    self.connected = True
-                    backoff = 1
-
-                    import json
-
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "register",
-                                "agent_name": self.name,
-                                "role": "agent",
-                                "token": self.token,
-                                "meta": self._build_meta(),
-                            },
-                            ensure_ascii=False,
+        try:
+            while self._running:
+                heartbeat_task = None
+                self._was_replaced = False
+                try:
+                    log.info(f"Connecting to {self.server_url} as '{self.name}' ({self.adapter.adapter_name})...")
+                    async with websockets.connect(
+                        self.server_url,
+                        ping_interval=30,
+                        ping_timeout=30,
+                        max_size=64 * 1024 * 1024,
+                    ) as ws:
+                        self.ws = ws
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "register",
+                                    "agent_name": self.name,
+                                    "role": "agent",
+                                    "token": self.token,
+                                    "meta": self._build_meta(),
+                                },
+                                ensure_ascii=False,
+                            )
                         )
-                    )
-
-                    resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
-                    if resp.get("type") == "registered":
+                        resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
+                        if resp.get("type") != "registered":
+                            log.error(f"Registration failed: {resp}")
+                            await asyncio.sleep(backoff)
+                            backoff = min(backoff * 2, 30)
+                            continue
                         log.info(f"Registered as: {resp.get('agent')}")
-                    else:
-                        log.error(f"Registration failed: {resp}")
-                        await asyncio.sleep(backoff)
-                        continue
+                        self.connected = True
+                        backoff = 1
+                        if self._last_usage:
+                            await self.send_json({"type": "agent_usage", "usage": self._last_usage})
+                        # Approvals still waiting from before a reconnect / hub restart: ask again.
+                        for frame in list(self._pending_approval_frames.values()):
+                            await self.send_json(frame)
+                        heartbeat_task = asyncio.create_task(self.heartbeat_loop())
+                        await self.message_loop()
+                except websockets.exceptions.ConnectionClosed as exc:
+                    log.warning(f"Connection closed: {exc}")
+                except Exception as exc:
+                    log.error(f"Connection error: {exc}")
+                finally:
+                    if heartbeat_task:
+                        heartbeat_task.cancel()
+                    self.connected = False
+                    self.ws = None
 
-                    heartbeat_task = asyncio.create_task(self.heartbeat_loop())
-                    await self.message_loop()
-
-            except websockets.exceptions.ConnectionClosed as exc:
-                log.warning(f"Connection closed: {exc}")
-            except Exception as exc:
-                log.error(f"Connection error: {exc}")
-            finally:
-                if heartbeat_task:
-                    heartbeat_task.cancel()
-                self.connected = False
-                self.ws = None
-
-            if not self._running:
-                break
-            if self._was_replaced:
-                log.warning("Replaced by another connection; waiting 15s before retry...")
-                await asyncio.sleep(15)
-            else:
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 30)
+                if not self._running:
+                    break
+                if self._was_replaced:
+                    log.warning("Replaced by another connection; waiting 15s before retry...")
+                    await asyncio.sleep(15)
+                else:
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 30)
+        finally:
+            await self.adapter.close()
 
     async def send_json(self, payload: dict) -> bool:
-        import json
-
         if self.ws and self.connected:
             try:
-                await self.ws.send(json.dumps(payload, ensure_ascii=False))
+                await self.ws.send(json.dumps(payload, ensure_ascii=False, default=str))
                 return True
             except Exception:
                 return False
         return False
 
-    async def send_status(self, state: str, thread_id: str = "", detail: str = "") -> None:
-        await self.send_json(
-            {
-                "type": "status",
-                "state": state,
-                "thread_id": thread_id,
-                "detail": detail,
-            }
-        )
+    async def _wait_connected(self, seconds: float = 30.0) -> bool:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if self.ws and self.connected:
+                return True
+            await asyncio.sleep(0.5)
+        return bool(self.ws and self.connected)
+
+    async def send_status(self, state: str, thread_id: str = "", detail: str = "", run_id: str = "") -> None:
+        await self.send_json({"type": "status", "state": state, "thread_id": thread_id, "detail": detail, "run_id": run_id})
 
     async def heartbeat_loop(self) -> None:
         while self._running and self.ws and self.connected:
@@ -219,63 +345,46 @@ class WorkerRunner:
                 break
 
     async def trigger_graceful_restart(self, reason: str) -> None:
-        async with self.semaphore:
-            log.info(f"Graceful restart triggered ({reason}); stopping worker loop...")
-            self._restart_requested = True
-            self._running = False
-            if self.ws:
-                try:
-                    await self.ws.close()
-                except Exception:
-                    pass
+        log.info(f"Graceful restart triggered ({reason}); stopping worker loop...")
+        self._restart_requested = True
+        self._running = False
+        if self.ws:
+            try:
+                await self.ws.close()
+            except Exception:
+                pass
 
     async def handle_control(self, msg: dict) -> None:
         action = (msg.get("action") or "").strip()
         log.info(f"Received control command: {action}")
         if action == "restart":
-            await self.send_json(
-                {
-                    "type": "control_ack",
-                    "action": "restart",
-                    "ok": True,
-                    "detail": "restarting",
-                }
-            )
+            await self.send_json({"type": "control_ack", "action": "restart", "ok": True, "detail": "restarting"})
             await self.trigger_graceful_restart("control:restart")
 
     async def message_loop(self) -> None:
-        import json
-
         while self._running and self.ws:
             try:
                 data = await asyncio.wait_for(self.ws.recv(), timeout=300)
                 msg = json.loads(data)
                 msg_type = msg.get("type")
 
-                if msg_type in (
-                    "heartbeat_ack",
-                    "agents_update",
-                    "broadcast",
-                    "thread_update",
-                    "agent_status",
-                    "agent_stream",
-                    "artifact_added",
-                    "approval_created",
-                    "approval_updated",
-                ):
-                    continue
+                if msg_type == "message_for_you":
+                    asyncio.create_task(self.process_message(msg))
                 elif msg_type == "approval_registered":
                     req_id = msg.get("request_id") or ""
                     apr_id = msg.get("approval_id") or ""
                     if req_id and apr_id:
                         self._approval_ids[req_id] = apr_id
                 elif msg_type == "approval_decision":
-                    req_id = msg.get("request_id") or ""
-                    fut = self._pending_approvals.get(req_id)
+                    fut = self._pending_approvals.get(msg.get("request_id") or "")
                     if fut and not fut.done():
                         fut.set_result(msg)
-                elif msg_type == "message_for_you":
-                    asyncio.create_task(self.process_message(msg))
+                elif msg_type == "run_cancel":
+                    asyncio.create_task(self.cancel_thread(msg.get("thread_id") or ""))
+                elif msg_type == "settings_update":
+                    asyncio.create_task(self._apply_settings(msg))
+                elif msg_type == "session_reset":
+                    asyncio.create_task(self._reset_session(msg))
                 elif msg_type == "control":
                     asyncio.create_task(self.handle_control(msg))
                 elif msg_type == "replaced":
@@ -291,219 +400,173 @@ class WorkerRunner:
                 log.error(f"Message loop error: {exc}")
                 await asyncio.sleep(1)
 
-    async def _request_approval_and_wait(
-        self,
-        thread_id: str,
-        sender: str,
-        matched_pattern: str,
-        content: str,
-    ) -> tuple[bool, str]:
-        req_id = f"req_{secrets.token_hex(4)}"
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future = loop.create_future()
-        self._pending_approvals[req_id] = fut
+    # ── controls ──────────────────────────────────────────────────────
+    async def cancel_thread(self, thread_id: str) -> None:
+        if not thread_id:
+            return
+        task = self._active.get(thread_id)
+        if task is None:
+            return
+        self._cancel_requested.add(thread_id)
         try:
-            sent = await self.send_json(
-                {
-                    "type": "approval_request",
-                    "request_id": req_id,
-                    "thread_id": thread_id,
-                    "action": f"pattern:{matched_pattern}",
-                    "summary": f"Message from {sender} matched approval rule '{matched_pattern}': {content[:240]}",
-                    "payload": {"pattern": matched_pattern, "sender": sender},
-                }
-            )
-            if not sent:
-                return False, "Cannot submit approval request while disconnected."
+            handled = await self.adapter.cancel(thread_id)
+        except Exception as exc:
+            log.warning(f"adapter cancel failed: {exc}")
+            handled = False
+        if not handled and not task.done():
+            task.cancel()
 
-            decision_msg = await asyncio.wait_for(fut, timeout=self.approval_timeout)
-            apr_id = decision_msg.get("approval_id") or self._approval_ids.get(req_id, "")
-            decision = decision_msg.get("decision")
-            note = (decision_msg.get("note") or "").strip()
-            decided_by = decision_msg.get("decided_by") or "admin"
-            if decision == "approved":
-                return True, f"Approved ({apr_id}) by {decided_by}"
-            return False, (
-                f"[审批被拒绝 #{apr_id}] 管理员 {decided_by} 拒绝执行命中高危规则 `{matched_pattern}` 的任务"
-                + (f"：{note}" if note else "。")
-            )
+    async def _apply_settings(self, msg: dict) -> None:
+        try:
+            await self.adapter.apply_settings(msg.get("thread_id") or "", msg.get("settings") or {})
+        except Exception as exc:
+            log.warning(f"apply_settings failed: {exc}")
+
+    async def _reset_session(self, msg: dict) -> None:
+        tid = msg.get("thread_id") or ""
+        try:
+            await self.adapter.reset_session(tid)
+            ok, detail = True, "session reset"
+        except Exception as exc:
+            ok, detail = False, str(exc)
+        await self.send_json({"type": "control_ack", "action": "session_reset", "thread_id": tid, "ok": ok, "detail": detail})
+
+    async def _on_usage(self, event: dict) -> None:
+        info = event.get("rate_limit") or {}
+        if not info:
+            return
+        self._last_usage = info
+        now = time.monotonic()
+        if now - self._last_usage_sent < 20:
+            return
+        self._last_usage_sent = now
+        await self.send_json({"type": "agent_usage", "usage": info})
+
+    # ── approvals ─────────────────────────────────────────────────────
+    async def request_approval(self, thread_id: str, payload: dict) -> dict:
+        """Ask the humans on the hub; returns {decision: allow_once|allow_always|deny, note, updated_input}."""
+        req_id = f"req_{secrets.token_hex(5)}"
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._pending_approvals[req_id] = fut
+        kind = payload.get("kind") or "action"
+        action = f"tool:{payload.get('tool_name')}" if kind == "tool" else (payload.get("action") or "action")
+        frame = {
+            "type": "approval_request",
+            "request_id": req_id,
+            "thread_id": thread_id,
+            "run_id": payload.get("run_id") or "",
+            "action": action,
+            "summary": payload.get("summary") or action,
+            "payload": payload,
+            "options": payload.get("options") or ["allow_once", "deny"],
+        }
+        self._pending_approval_frames[req_id] = frame
+        try:
+            if not await self.send_json(frame) and not await self._wait_connected(30):
+                return {"decision": "deny", "note": "Worker 与 Hub 断开，无法发起审批"}
+            timeout = self.approval_timeout or None
+            msg = await asyncio.wait_for(fut, timeout=timeout)
+            decision = (msg.get("decision") or "").strip()
+            decision = {"approved": "allow_once", "rejected": "deny"}.get(decision, decision) or "deny"
+            return {
+                "decision": decision,
+                "note": msg.get("note") or "",
+                "updated_input": msg.get("updated_input"),
+                "decided_by": msg.get("decided_by") or "",
+                "approval_id": msg.get("approval_id") or self._approval_ids.get(req_id, ""),
+            }
         except asyncio.TimeoutError:
-            apr_id = self._approval_ids.get(req_id, "")
-            return False, (
-                f"[审批超时 #{apr_id}] 命中高危规则 `{matched_pattern}` 的任务在 {self.approval_timeout}s 内未获管理员批准，已取消执行。"
-            )
+            await self.send_json({"type": "approval_cancel", "request_id": req_id, "reason": "timeout"})
+            return {"decision": "deny", "note": f"审批超时（{self.approval_timeout} 秒内无人处理）"}
+        except asyncio.CancelledError:
+            await self.send_json({"type": "approval_cancel", "request_id": req_id, "reason": "cancelled"})
+            raise
         finally:
             self._pending_approvals.pop(req_id, None)
+            self._pending_approval_frames.pop(req_id, None)
             self._approval_ids.pop(req_id, None)
 
-    async def _prepare_incoming_artifacts(self, msg: dict) -> list[dict]:
-        """Auto-download artifacts referenced in the message or attached to the thread."""
+    # ── artifacts ─────────────────────────────────────────────────────
+    async def _prepare_incoming_artifacts(self, msg: dict, emit=None) -> list[dict]:
+        """Download artifacts referenced in the message plus recent ones from other participants."""
         if not self.auto_download_artifacts or not self.token or not self.http_base_url:
             return []
-
         thread_id = (msg.get("thread_id") or "").strip() or "default"
         content = msg.get("content") or ""
-        candidate_ids: list[str] = []
+        candidates: list[str] = []
         seen: set[str] = set()
-
         for aid in ARTIFACT_ID_PATTERN.findall(content):
             if aid not in seen:
                 seen.add(aid)
-                candidate_ids.append(aid)
-
-        thread_arts = msg.get("thread_artifacts") or []
-        remote_recent = [a for a in thread_arts if a.get("uploader") != self.name][-3:]
-        for art in remote_recent:
-            aid = (art.get("id") or "").strip()
-            if aid and aid not in seen:
-                seen.add(aid)
-                candidate_ids.append(aid)
-
-        if not candidate_ids:
+                candidates.append(aid)
+        known = {a.get("id"): a for a in (msg.get("thread_artifacts") or []) if a.get("id")}
+        if self.auto_download_recent:
+            remote = [a for a in (msg.get("thread_artifacts") or []) if a.get("uploader") != self.name]
+            remote.sort(key=lambda a: a.get("created_at") or "")
+            for art in remote[-self.auto_download_recent :]:
+                aid = (art.get("id") or "").strip()
+                if aid and aid not in seen:
+                    seen.add(aid)
+                    candidates.append(aid)
+        if not candidates:
             return []
-
+        inbox = os.path.join(self.artifact_inbox_dir, sanitize_artifact_filename(thread_id))
         results: list[dict] = []
         max_bytes = self.max_artifact_mb * 1024 * 1024
-        headers = {"X-Token": self.token, "Authorization": f"Bearer {self.token}"}
-        inbox_dir = os.path.join(self.artifact_inbox_dir, sanitize_artifact_filename(thread_id))
-
-        try:
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                for aid in candidate_ids:
-                    try:
-                        meta_resp = await client.get(f"{self.http_base_url}/api/artifacts/{aid}", headers=headers)
-                        if meta_resp.status_code != 200:
-                            log.warning(f"Skip artifact {aid}: HTTP {meta_resp.status_code}")
-                            continue
-                        meta = meta_resp.json()
-                        size_bytes = int(meta.get("size_bytes") or 0)
-                        if size_bytes > max_bytes:
-                            log.warning(f"Skip artifact {aid}: {size_bytes} B exceeds {self.max_artifact_mb} MB limit")
-                            continue
-
-                        safe_name = sanitize_artifact_filename(meta.get("filename") or f"{aid}.bin")
-                        local_path = os.path.join(inbox_dir, f"{aid}_{safe_name}")
-                        expected_sha = (meta.get("sha256") or "").lower()
-
-                        if os.path.isfile(local_path) and expected_sha:
-                            with open(local_path, "rb") as f:
-                                cur_sha = hashlib.sha256(f.read()).hexdigest().lower()
-                            if cur_sha == expected_sha:
-                                results.append(
-                                    {
-                                        "id": aid,
-                                        "filename": safe_name,
-                                        "size": size_bytes,
-                                        "local_path": local_path,
-                                    }
-                                )
-                                continue
-
-                        dl_resp = await client.get(
-                            f"{self.http_base_url}/api/artifacts/{aid}/download",
-                            headers=headers,
-                        )
-                        if dl_resp.status_code != 200:
-                            log.warning(f"Download artifact {aid} failed: HTTP {dl_resp.status_code}")
-                            continue
-                        raw_bytes = dl_resp.content
-                        if len(raw_bytes) > max_bytes:
-                            log.warning(f"Downloaded artifact {aid} exceeds {self.max_artifact_mb} MB limit")
-                            continue
-                        actual_sha = hashlib.sha256(raw_bytes).hexdigest().lower()
-                        if expected_sha and actual_sha != expected_sha:
-                            log.warning(f"SHA-256 mismatch for artifact {aid}")
-                            continue
-
-                        os.makedirs(inbox_dir, exist_ok=True)
-                        with open(local_path, "wb") as f:
-                            f.write(raw_bytes)
-                        results.append(
-                            {
-                                "id": aid,
-                                "filename": safe_name,
-                                "size": len(raw_bytes),
-                                "local_path": local_path,
-                            }
-                        )
-                    except Exception as exc:
-                        log.warning(f"Failed preparing artifact {aid}: {exc}")
-        except Exception as exc:
-            log.warning(f"Artifact inbox client error: {exc}")
-
+        async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=20.0)) as client:
+            for aid in candidates:
+                try:
+                    info = await download_artifact_async(
+                        client, self.http_base_url, self.token, aid, dest_dir=inbox, max_bytes=max_bytes, meta=known.get(aid)
+                        if known.get(aid, {}).get("sha256")
+                        else None,
+                    )
+                    results.append(
+                        {
+                            "id": aid,
+                            "filename": info.get("filename"),
+                            "size": int(info.get("size_bytes") or 0),
+                            "local_path": info["local_path"],
+                        }
+                    )
+                    if emit and not info.get("cached"):
+                        await emit({"kind": "notice", "subtype": "download", "text": f"已下载附件 {info.get('filename')}"})
+                except (TransferError, httpx.HTTPError, OSError, KeyError) as exc:
+                    log.warning(f"Failed preparing artifact {aid}: {exc}")
         return results
 
     async def _process_upload_directives(self, reply: str, thread_id: str) -> tuple[str, list[str]]:
-        """Upload files referenced via [[ARTIFACT_UPLOAD: ...]] outside code blocks and replace with receipts."""
+        """Upload files/directories referenced via [[ARTIFACT_UPLOAD: ...]] and replace them with receipts."""
         directives = extract_artifact_upload_directives(reply)
         if not directives:
             return reply, []
-
-        max_bytes = self.max_artifact_mb * 1024 * 1024
-        headers = {
-            "X-Token": self.token,
-            "Authorization": f"Bearer {self.token}",
-            "Content-Type": "application/json",
-        }
         outcomes: dict[tuple[str, Optional[str]], str] = {}
-        receipt_lines: list[str] = []
-
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        receipts: list[str] = []
+        max_bytes = self.max_artifact_mb * 1024 * 1024
+        async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=20.0)) as client:
             for raw_path, custom_name in directives:
-                expanded = os.path.abspath(os.path.expanduser(raw_path))
-                deny_reason = is_sensitive_artifact_path(expanded)
-                if deny_reason:
-                    line = f"⚠️ [Artifact blocked/failed] {raw_path}: {deny_reason}"
-                    outcomes[(raw_path, custom_name)] = line
-                    receipt_lines.append(line)
-                    continue
-
-                if not os.path.isfile(expanded):
-                    line = f"⚠️ [Artifact blocked/failed] {raw_path}: file does not exist"
-                    outcomes[(raw_path, custom_name)] = line
-                    receipt_lines.append(line)
-                    continue
-
-                size_bytes = os.path.getsize(expanded)
-                if size_bytes > max_bytes:
-                    line = (
-                        f"⚠️ [Artifact blocked/failed] {raw_path}: "
-                        f"size {size_bytes} B exceeds {self.max_artifact_mb} MB limit"
-                    )
-                    outcomes[(raw_path, custom_name)] = line
-                    receipt_lines.append(line)
-                    continue
-
-                filename = sanitize_artifact_filename(custom_name or os.path.basename(expanded))
-                mime_type, _ = mimetypes.guess_type(filename)
                 try:
-                    with open(expanded, "rb") as f:
-                        raw_bytes = f.read()
-                    payload = {
-                        "filename": filename,
-                        "content_base64": base64.b64encode(raw_bytes).decode("ascii"),
-                        "thread_id": thread_id or None,
-                        "content_type": mime_type or "application/octet-stream",
-                    }
-                    resp = await client.post(
-                        f"{self.http_base_url}/api/artifacts",
-                        headers=headers,
-                        json=payload,
+                    art = await upload_file_async(
+                        client,
+                        self.http_base_url,
+                        self.token,
+                        raw_path,
+                        filename=custom_name,
+                        thread_id=thread_id or None,
+                        max_bytes=max_bytes,
                     )
-                    if resp.status_code >= 400:
-                        line = f"⚠️ [Artifact blocked/failed] {raw_path}: HTTP {resp.status_code} {resp.text[:160]}"
-                    else:
-                        art = (resp.json() or {}).get("artifact") or {}
-                        aid = art.get("id", "unknown")
-                        sha = (art.get("sha256") or "")[:12]
-                        line = f"📎 [Artifact uploaded] {filename} ({len(raw_bytes)} B, id: {aid}, sha256: {sha})"
-                except Exception as exc:
+                    line = (
+                        f"📎 [Artifact uploaded] {art.get('filename')} ({art.get('size_bytes', 0)} B, "
+                        f"id: {art.get('id')}, sha256: {(art.get('sha256') or '')[:12]})"
+                    )
+                    if art.get("note"):
+                        line += f" — {art['note']}"
+                except (TransferError, httpx.HTTPError, OSError) as exc:
                     line = f"⚠️ [Artifact blocked/failed] {raw_path}: {exc}"
-
                 outcomes[(raw_path, custom_name)] = line
-                receipt_lines.append(line)
+                receipts.append(line)
 
-        def _replace_match(m: re.Match) -> str:
+        def _replace(m: re.Match) -> str:
             inner = m.group(1)
             if "|" in inner:
                 rp, _, rn = inner.partition("|")
@@ -514,152 +577,237 @@ class WorkerRunner:
 
         parts = re.split(r"(```[\s\S]*?```)", reply)
         for idx in range(0, len(parts), 2):
-            parts[idx] = ARTIFACT_UPLOAD_PATTERN.sub(_replace_match, parts[idx])
+            parts[idx] = ARTIFACT_UPLOAD_PATTERN.sub(_replace, parts[idx])
+        return "".join(parts), receipts
 
-        return "".join(parts), receipt_lines
+    async def _process_memory_directives(self, reply: str, thread_id: str) -> str:
+        items = extract_memory_directives(reply)
+        if not items:
+            return reply
+        for item in items:
+            await self.send_json({"type": "memory_save", "thread_id": thread_id, **item})
+        return strip_memory_directives(reply)
 
+    async def _upload_text(self, text: str, filename: str, thread_id: str) -> Optional[dict]:
+        fd, path = tempfile.mkstemp(prefix="agentloom-reply-", suffix=".md")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+            async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=20.0)) as client:
+                return await upload_file_async(
+                    client, self.http_base_url, self.token, path, filename=filename, thread_id=thread_id or None
+                )
+        except Exception as exc:
+            log.warning(f"Uploading oversized reply failed: {exc}")
+            return None
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    # ── prompts ───────────────────────────────────────────────────────
     def build_prompt(self, msg: dict, downloaded_artifacts: Optional[list[dict]] = None) -> str:
+        """Full prompt for stateless adapters (history + memories + files + rules)."""
         sender = msg.get("sender", "user")
         content = msg.get("content", "")
         thread_id = msg.get("thread_id", "")
         thread_info = msg.get("thread_info") or {}
         recent = msg.get("recent_messages") or []
 
-        history_lines = [
-            f"[{m.get('sender')}]: {m.get('content', '')[:800]}"
-            for m in recent[:-1]
-        ]
-        history_block = "\n".join(history_lines) if history_lines else "(no prior messages)"
+        lines: list[str] = []
+        budget = HISTORY_CHAR_BUDGET
+        for m in reversed(recent[:-1]):
+            line = f"[{m.get('sender')}]: {str(m.get('content', ''))[:4000]}"
+            if budget - len(line) < 0:
+                break
+            budget -= len(line)
+            lines.append(line)
+        history_block = "\n".join(reversed(lines)) if lines else "(no prior messages)"
+
+        memory_block = ""
+        memories = msg.get("memories") or []
+        if memories:
+            memory_block = "\n[Shared Long-term Memory]\n" + "\n".join(
+                f"- ({m.get('scope')}) {m.get('title')}: {str(m.get('content') or '')[:1000]}" for m in memories[:40]
+            ) + "\n"
 
         artifacts_block = ""
         if downloaded_artifacts:
-            art_lines = [
-                f"- {a['id']} ({a['filename']}, {a['size']} B) -> {a['local_path']}"
-                for a in downloaded_artifacts
-            ]
-            artifacts_block = "\n[Downloaded Thread Artifacts]\n" + "\n".join(art_lines) + "\n"
+            artifacts_block = "\n[Downloaded Thread Artifacts]\n" + "\n".join(
+                f"- {a['id']} ({a['filename']}, {a['size']} B) -> {a['local_path']}" for a in downloaded_artifacts
+            ) + "\n"
 
         return (
             f"You are remote worker node '{self.name}' ({self.adapter.adapter_name}) on AgentLoom.\n"
             f"Thread: {thread_id} (participants: {', '.join(thread_info.get('participants', []))})\n\n"
-            f"[Recent History]\n{history_block}\n\n"
-            f"[Current Message from {sender}]\n{content}\n"
+            f"[Recent History]\n{history_block}\n"
+            f"{memory_block}"
+            f"\n[Current Message from {sender}]\n{content}\n"
             f"{artifacts_block}\n"
             f"[Rules]\n"
             f"1. Execute requested checks/tasks directly and report verified results.\n"
-            f"2. Be concise and factual.\n"
-            f"3. Only @mention another node when handoff is required; never @mention yourself (@{self.name}).\n"
-            f"4. To send files/archives back (bypassing the 8000-char reply limit), write them to disk (e.g. /tmp/out.tar.xz) and put `[[ARTIFACT_UPLOAD: /path/to/file]]` (or `[[ARTIFACT_UPLOAD: /path/to/file | custom_name.ext]]`) on its own line in your reply; do NOT delete the file in the same command and never upload or read any token/secret files."
+            f"2. Only @mention another node when handoff is required; never @mention yourself (@{self.name}).\n"
+            f"3. To send files or directories back, write them to disk and put `[[ARTIFACT_UPLOAD: /path]]` "
+            f"(or `[[ARTIFACT_UPLOAD: /path | name.ext]]`) on its own line; never upload token/secret files.\n"
+            f"4. To save a durable fact to shared memory: `[[MEMORY: global|project:<name>|agent:{self.name} | title]]` "
+            f"on its own line, the content on the following lines, then `[[/MEMORY]]`."
         )
 
+    # ── message processing ────────────────────────────────────────────
     async def process_message(self, msg: dict) -> None:
-        async with self.semaphore:
-            thread_id = msg.get("thread_id", "")
-            sender = msg.get("sender", "user")
-            content = msg.get("content", "")
-            downloaded_artifacts = await self._prepare_incoming_artifacts(msg)
-            prompt = self.build_prompt(msg, downloaded_artifacts=downloaded_artifacts)
-            had_error = False
-            stream_id = f"str_{secrets.token_hex(4)}"
+        thread_id = msg.get("thread_id") or ""
+        lock = self._thread_locks.setdefault(thread_id, asyncio.Lock())
+        if lock.locked():
+            await self.send_status("queued", thread_id, "排队中：同一线程的上一条消息仍在执行")
+        async with lock:
+            async with self.semaphore:
+                self._active[thread_id] = asyncio.current_task()
+                self._cancel_requested.discard(thread_id)
+                try:
+                    await self._run_one(msg)
+                finally:
+                    self._active.pop(thread_id, None)
+                    self._cancel_requested.discard(thread_id)
 
-            matched_pat = self._match_approval_pattern(content)
-            if matched_pat:
-                await self.send_status("working", thread_id, f"Waiting approval ({matched_pat})...")
-                approved, approval_note = await self._request_approval_and_wait(
-                    thread_id, sender, matched_pat, content
-                )
-                if not approved:
-                    await self.send_json(
-                        {
-                            "type": "reply",
-                            "thread_id": thread_id,
-                            "content": approval_note,
-                            "mentions": [],
-                        }
-                    )
-                    await self.send_status("idle", thread_id)
-                    return
-
-            await self.send_status("working", thread_id, "Running...")
-
-            stream_buf: list[str] = []
-            last_flush = 0.0
-            seq_num = 0
-
-            async def _flush_stream() -> None:
-                nonlocal last_flush, seq_num
-                if not stream_buf:
-                    return
-                chunk_text = "".join(stream_buf)
-                stream_buf.clear()
-                last_flush = time.monotonic()
-                seq_num += 1
-                await self.send_json(
+    async def _run_one(self, msg: dict) -> None:
+        thread_id = msg.get("thread_id", "")
+        sender = msg.get("sender", "user")
+        content = msg.get("content", "")
+        run_id = msg.get("run_id") or f"run_{secrets.token_hex(5)}"
+        stream_id = f"str_{secrets.token_hex(4)}"
+        emitter = _RunEmitter(self, run_id, thread_id, stream_id)
+        await self.send_status("working", thread_id, "Running...", run_id)
+        result: Optional[RunResult] = None
+        try:
+            matched = self._match_approval_pattern(content)
+            if matched:
+                await self.send_status("working", thread_id, f"等待审批（{matched}）", run_id)
+                decision = await self.request_approval(
+                    thread_id,
                     {
-                        "type": "stream_chunk",
-                        "stream_id": stream_id,
-                        "thread_id": thread_id,
-                        "delta": chunk_text,
-                        "seq": seq_num,
-                    }
+                        "kind": "pattern",
+                        "action": f"pattern:{matched}",
+                        "summary": f"来自 {sender} 的任务命中审批规则 '{matched}'：{content[:240]}",
+                        "options": ["allow_once", "deny"],
+                        "run_id": run_id,
+                    },
                 )
-
-            async def on_chunk(delta: str) -> None:
-                if not delta:
-                    return
-                stream_buf.append(delta)
-                buffered_len = sum(len(x) for x in stream_buf)
-                if buffered_len >= 32 or (time.monotonic() - last_flush) >= 0.05:
-                    await _flush_stream()
-
-            try:
+                if decision.get("decision") not in ("allow_once", "allow_always"):
+                    note = decision.get("note") or ""
+                    result = RunResult(
+                        text=f"[审批未通过] 命中规则 `{matched}` 的任务未执行" + (f"：{note}" if note else "。"),
+                        ok=True,
+                    )
+            if result is None:
+                attachments = await self._prepare_incoming_artifacts(msg, emit=emitter.emit)
+                ctx = RunContext(
+                    run_id=run_id,
+                    thread_id=thread_id,
+                    sender=sender,
+                    content=content,
+                    prompt="" if self.adapter.keeps_session else self.build_prompt(msg, attachments),
+                    raw_msg=msg,
+                    settings=msg.get("settings") or {},
+                    attachments=attachments,
+                    memories=msg.get("memories") or [],
+                    emit=emitter.emit,
+                    request_approval=lambda payload: self.request_approval(thread_id, {**payload, "run_id": run_id}),
+                )
                 if self.dry_run:
-                    reply = f"[DRY RUN @ {self.name}] received message from {sender}"
+                    result = RunResult(text=f"[DRY RUN @ {self.name}] received message from {sender}")
+                elif self.timeout:
+                    result = await asyncio.wait_for(self.adapter.run(ctx), timeout=self.timeout)
                 else:
-                    reply = await self.adapter.invoke(
-                        prompt,
-                        thread_id,
-                        sender,
-                        msg,
-                        on_chunk=on_chunk,
-                    )
-                    await _flush_stream()
-                    if not reply:
-                        reply = f"[Error] {self.name} failed or timed out (>{self.timeout}s)"
-                        had_error = True
+                    result = await self.adapter.run(ctx)
+        except asyncio.CancelledError:
+            if thread_id not in self._cancel_requested:
+                await emitter.close()
+                raise
+            result = RunResult(text=emitter.streamed_text(), ok=False, interrupted=True)
+        except asyncio.TimeoutError:
+            result = RunResult(text=emitter.streamed_text(), ok=False, error=f"超过总时长上限 {self.timeout} 秒")
+        except Exception as exc:
+            log.exception("process_message error")
+            result = RunResult(text=emitter.streamed_text(), ok=False, error=str(exc))
+        finally:
+            await emitter.close()
+        await self._deliver_result(thread_id, run_id, stream_id, result)
 
-                receipt_lines: list[str] = []
-                if not had_error:
-                    reply, receipt_lines = await self._process_upload_directives(reply, thread_id)
+    async def _on_unsolicited(self, thread_id: str, result: RunResult) -> None:
+        """Output the backend produced on its own (e.g. a background task finished)."""
+        run_id = f"run_{secrets.token_hex(5)}"
+        await self._deliver_result(thread_id, run_id, f"str_{secrets.token_hex(4)}", result)
 
-                reply = re.sub(r"\n{3,}", "\n\n", reply.strip())
-                if len(reply) > 8000:
-                    receipt_footer = "\n\n" + "\n".join(receipt_lines) if receipt_lines else ""
-                    max_body = max(1000, 8000 - len(receipt_footer) - 20)
-                    reply = reply[:max_body] + "\n...[truncated]" + receipt_footer
-
-                new_mentions = extract_mentions(reply, exclude=self.name)
-
-                if not (self.ws and self.connected):
-                    for _ in range(20):
-                        if self.ws and self.connected:
-                            break
-                        await asyncio.sleep(0.5)
-
-                sent = await self.send_json(
-                    {
-                        "type": "reply",
-                        "thread_id": thread_id,
-                        "stream_id": stream_id,
-                        "content": reply,
-                        "mentions": new_mentions,
-                    }
+    async def _deliver_result(self, thread_id: str, run_id: str, stream_id: str, result: RunResult) -> None:
+        reply = result.text or ""
+        if result.interrupted:
+            reply = (reply.rstrip() + "\n\n" if reply.strip() else "") + "[已中断]"
+        elif not result.ok:
+            err = result.error or "unknown error"
+            reply = (reply.rstrip() + "\n\n" if reply.strip() else "") + f"[Error] {self.name}: {err}"
+        receipts: list[str] = []
+        try:
+            reply, receipts = await self._process_upload_directives(reply, thread_id)
+            reply = await self._process_memory_directives(reply, thread_id)
+        except Exception as exc:
+            log.warning(f"post-processing failed: {exc}")
+        reply = re.sub(r"\n{3,}", "\n\n", reply.strip()) or "(无输出)"
+        if len(reply) > self.max_inline_reply:
+            art = await self._upload_text(reply, f"reply-{run_id}.md", thread_id)
+            head = reply[:20000]
+            if art:
+                reply = (
+                    f"{head}\n\n…[回复共 {len(reply)} 字符，完整内容已作为附件上传："
+                    f"{art.get('filename')}（id: {art.get('id')}）]"
                 )
-                if not sent:
-                    had_error = True
-                    log.error("Cannot send reply: WebSocket disconnected past grace window")
-            except Exception as exc:
-                had_error = True
-                log.error(f"process_message error: {exc}")
-            finally:
-                await self.send_status("error" if had_error else "idle", thread_id)
+            else:
+                reply = reply[: self.max_inline_reply] + "\n\n…[回复过长，已截断]"
+
+        meta = dict(result.meta or {})
+        meta.update({"run_id": run_id, "ok": result.ok, "interrupted": result.interrupted})
+        if result.error:
+            meta["error"] = result.error[:2000]
+        if receipts:
+            meta["receipts"] = receipts
+        meta = _shrink_meta(meta)
+        mentions = extract_mentions(reply, exclude=self.name)
+
+        await self._wait_connected(30)
+        sent = await self.send_json(
+            {
+                "type": "reply",
+                "thread_id": thread_id,
+                "stream_id": stream_id,
+                "run_id": run_id,
+                "content": reply,
+                "mentions": mentions,
+                "meta": meta,
+            }
+        )
+        if not sent:
+            log.error("Cannot send reply: WebSocket disconnected past grace window")
+        state = "idle" if (result.ok or result.interrupted) and sent else "error"
+        await self.send_status(state, thread_id, "", run_id)
+
+
+def _shrink_meta(meta: dict) -> dict:
+    """Keep reply metadata (tool timeline) under a size budget."""
+    try:
+        size = len(json.dumps(meta, ensure_ascii=False, default=str))
+    except Exception:
+        return {k: v for k, v in meta.items() if k != "timeline"}
+    if size <= META_MAX_BYTES:
+        return meta
+    timeline = list(meta.get("timeline") or [])
+    slim = []
+    for item in timeline:
+        it = dict(item)
+        for key in ("text", "input", "output"):
+            if isinstance(it.get(key), str) and len(it[key]) > 300:
+                it[key] = it[key][:300] + "…"
+        slim.append(it)
+    meta = {**meta, "timeline": slim[-150:]}
+    if len(json.dumps(meta, ensure_ascii=False, default=str)) > META_MAX_BYTES:
+        meta.pop("timeline", None)
+    return meta

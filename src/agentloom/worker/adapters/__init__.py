@@ -1,19 +1,66 @@
-"""Base adapter interface and registry for AgentLoom workers."""
+"""Base adapter interface and registry for AgentLoom workers.
+
+Adapters implement either the legacy ``invoke()`` (prompt in, text out, optional
+text streaming) or the richer ``run()`` interface (structured run events, human
+approvals, cancellation, per-thread settings and long-lived sessions).  The
+default ``run()`` wraps ``invoke()`` so every legacy adapter keeps working.
+"""
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
-from typing import Awaitable, Callable, Optional
+from abc import ABC
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable, Optional
 
 StreamCallback = Callable[[str], Awaitable[None]]
+EventEmitter = Callable[[dict], Awaitable[None]]
+ApprovalRequester = Callable[[dict], Awaitable[dict]]
+
+
+async def _noop_emit(_event: dict) -> None:
+    return None
+
+
+async def _deny_all(_req: dict) -> dict:
+    return {"decision": "deny", "note": "no approval channel"}
+
+
+@dataclass
+class RunContext:
+    """Everything an adapter needs for one run (one incoming message)."""
+
+    run_id: str
+    thread_id: str
+    sender: str
+    content: str
+    prompt: str
+    raw_msg: dict = field(default_factory=dict)
+    settings: dict = field(default_factory=dict)
+    attachments: list[dict] = field(default_factory=list)
+    memories: list[dict] = field(default_factory=list)
+    emit: EventEmitter = _noop_emit
+    request_approval: ApprovalRequester = _deny_all
+
+
+@dataclass
+class RunResult:
+    text: str
+    ok: bool = True
+    interrupted: bool = False
+    error: str = ""
+    meta: dict = field(default_factory=dict)
+
+
+UnsolicitedHandler = Callable[[str, RunResult], Awaitable[None]]
 
 
 class BaseAdapter(ABC):
-    """Abstract interface implemented by every worker backend adapter."""
+    """Interface implemented by every worker backend adapter."""
 
     adapter_name: str = "base"
+    #: adapters with their own conversation memory don't need history in every prompt
+    keeps_session: bool = False
 
-    @abstractmethod
     async def invoke(
         self,
         prompt: str,
@@ -23,6 +70,42 @@ class BaseAdapter(ABC):
         on_chunk: Optional[StreamCallback] = None,
     ) -> Optional[str]:
         """Execute a prompt against the underlying agent and return its reply text."""
+        raise NotImplementedError
+
+    async def run(self, ctx: RunContext) -> RunResult:
+        """Run one message. Default: legacy ``invoke`` with text streaming."""
+
+        async def on_chunk(delta: str) -> None:
+            if delta:
+                await ctx.emit({"kind": "text", "delta": delta})
+
+        reply = await self.invoke(ctx.prompt, ctx.thread_id, ctx.sender, ctx.raw_msg, on_chunk=on_chunk)
+        if reply is None:
+            return RunResult(text="", ok=False, error="backend failed or timed out")
+        return RunResult(text=reply, ok=True)
+
+    async def cancel(self, thread_id: str) -> bool:
+        """Ask the backend to stop the run for ``thread_id``. False = runner cancels the task."""
+        return False
+
+    async def apply_settings(self, thread_id: str, settings: dict) -> None:
+        """Apply changed per-thread settings to a live session (if any)."""
+        return None
+
+    async def reset_session(self, thread_id: str) -> None:
+        """Forget the conversation state of ``thread_id`` (next run starts fresh)."""
+        return None
+
+    async def close(self) -> None:
+        return None
+
+    def set_unsolicited_handler(self, handler: Optional[UnsolicitedHandler]) -> None:
+        """Receive output the backend produced on its own (e.g. background task finished)."""
+        return None
+
+    def capabilities(self) -> dict:
+        """Settings the UI may offer for this adapter (models, efforts, permission modes, features)."""
+        return {"features": ["stream_text"]}
 
     def build_meta(self) -> dict:
         """Return adapter metadata reported to the Hub upon registration."""
@@ -38,8 +121,27 @@ def create_adapter(kind: str, **kwargs) -> BaseAdapter:
     from agentloom.worker.adapters.qwenpaw import QwenPawAdapter
 
     normalized = (kind or "hermes").strip().lower()
-    timeout = int(kwargs.get("timeout") or 300)
+    timeout = int(kwargs.get("timeout") or 0) or 3600
 
+    if normalized == "claude":
+        from agentloom.worker.adapters.claude_code import ClaudeCodeAdapter
+
+        return ClaudeCodeAdapter(
+            claude_bin=kwargs.get("claude_bin") or "claude",
+            workdir=kwargs.get("workdir") or "~",
+            model=kwargs.get("model") or "",
+            effort=kwargs.get("effort") or "",
+            permission_mode=kwargs.get("permission_mode") or "manual",
+            state_dir=kwargs.get("state_dir") or "",
+            policy_file=kwargs.get("policy_file") or "",
+            idle_timeout=int(kwargs.get("idle_timeout") or 0),
+            max_duration=int(kwargs.get("max_duration") or 0),
+            max_live_sessions=int(kwargs.get("max_live_sessions") or 2),
+            session_idle_close=int(kwargs.get("session_idle_close") or 1800),
+            add_dirs=kwargs.get("add_dirs") or [],
+            extra_args=kwargs.get("claude_args") or [],
+            system_prompt=kwargs.get("system_prompt") or "",
+        )
     if normalized == "hermes":
         return HermesAdapter(
             api_url=kwargs.get("api_url"),
@@ -66,8 +168,9 @@ def create_adapter(kind: str, **kwargs) -> BaseAdapter:
             command=kwargs.get("cli_command"),
             preset=kwargs.get("preset") or "claude",
             timeout=timeout,
+            idle_timeout=int(kwargs.get("idle_timeout") or 0),
         )
     if normalized == "echo":
         return EchoAdapter()
 
-    raise ValueError(f"Unknown adapter '{kind}'. Expected one of: hermes, openai, qwenpaw, cli, echo")
+    raise ValueError(f"Unknown adapter '{kind}'. Expected one of: claude, hermes, openai, qwenpaw, cli, echo")

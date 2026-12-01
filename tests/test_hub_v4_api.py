@@ -131,7 +131,7 @@ def test_hub_v4_mentions_meta_color_and_pagination(tmp_path: Path):
         assert "msg 4" in t_item["last_message"]["preview"]
         assert "alice" in t_item["participants"]
         assert t_item["round_count"] == 5
-        assert t_item["max_rounds"] > 0
+        assert t_item["max_rounds"] == 0  # unlimited by default
         assert t_item["is_closed"] is False
 
         # (4) Verify paginated GET /api/threads/{id}?limit=2&before=<message_id>

@@ -11,10 +11,11 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import time
 from collections import defaultdict
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -33,6 +34,7 @@ from agentloom.protocol import (
     extract_mentions,
     infer_role,
     make_topic,
+    normalize_memory_scope,
 )
 
 log = logging.getLogger("agentloom.hub")
@@ -44,12 +46,44 @@ INDEX_SECURITY_HEADERS = {
         "style-src 'self' 'unsafe-inline'; "
         "script-src 'self' 'unsafe-inline'; "
         "connect-src 'self' ws: wss:; "
-        "img-src 'self' data:; "
+        "img-src 'self' data: blob:; "
+        "media-src 'self' blob:; "
         "frame-ancestors 'none'"
     ),
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
     "X-Frame-Options": "DENY",
+}
+#: content types that may be rendered inline by the browser (never HTML/SVG/JS)
+INLINE_SAFE_TYPES = {
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/bmp",
+    "application/pdf",
+    "text/plain",
+    "audio/mpeg",
+    "audio/wav",
+    "video/mp4",
+    "video/webm",
+}
+TEXT_LIKE_TYPES = ("text/", "application/json", "application/xml", "application/x-yaml", "application/javascript")
+SETTINGS_KEYS = {
+    "model": 80,
+    "effort": 20,
+    "permission_mode": 40,
+    "cwd": 1024,
+    "project": 64,
+    "system_prompt": 8000,
+}
+APPROVAL_DECISIONS = {
+    "approved": ("approved", "allow_once"),
+    "allow_once": ("approved", "allow_once"),
+    "allow": ("approved", "allow_once"),
+    "allow_always": ("approved", "allow_always"),
+    "rejected": ("rejected", "deny"),
+    "deny": ("rejected", "deny"),
 }
 
 
@@ -118,13 +152,36 @@ def sanitize_agent_meta(meta: Optional[dict]) -> dict:
             cleaned["color"] = norm
         else:
             cleaned.pop("color", None)
+    caps = cleaned.get("adapter_caps")
+    if caps is not None and (not isinstance(caps, dict) or len(json.dumps(caps, default=str)) > 20000):
+        cleaned.pop("adapter_caps", None)
     return cleaned
 
 
 def sanitize_filename(name: str) -> str:
     base = os.path.basename((name or "").replace("\\", "/")).strip()
     cleaned = re.sub(r"[\x00-\x1f\x7f<>:\"/\\|?*]+", "_", base).strip(". ")
-    return (cleaned or "artifact.bin")[:120]
+    return (cleaned or "artifact.bin")[:160]
+
+
+def clean_settings(raw: Any) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict = {}
+    for key, limit in SETTINGS_KEYS.items():
+        if key in raw and raw[key] is not None:
+            val = str(raw[key]).strip()[:limit]
+            if val:
+                out[key] = val
+    return out
+
+
+def _utcnow() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _strip_meta(msg: dict) -> dict:
+    return {k: v for k, v in msg.items() if k != "meta"}
 
 
 class AgentStats:
@@ -135,6 +192,8 @@ class AgentStats:
         self.total_messages = 0
 
     def can_reply(self) -> bool:
+        if self.max_replies_per_hour <= 0:
+            return True
         hour_bucket = int(time.time()) // 3600
         return self.recent_replies.get(hour_bucket, 0) < self.max_replies_per_hour
 
@@ -150,37 +209,64 @@ class AgentStats:
 
 
 class Thread:
-    def __init__(self, thread_id: str, initiator: str, topic: str = "", max_rounds: int = 30):
+    """A collaboration thread. Only the last ``tail_limit`` messages live in memory."""
+
+    def __init__(self, thread_id: str, initiator: str, topic: str = "", max_rounds: int = 0, tail_limit: int = 300):
         self.id = thread_id
         self.participants: set[str] = set()
         if initiator:
             self.participants.add(initiator)
         self.messages: list[dict] = []
+        self.message_count = 0
         self.round_count = 0
         self.max_rounds = max_rounds
+        self.tail_limit = max(20, tail_limit)
         self.manually_closed = False
         self.created_at = datetime.now(timezone.utc)
         self.topic = topic
         self.last_activity = datetime.now(timezone.utc)
+        self.agent_senders: set[str] = set()
+        self.mentioned: set[str] = set()
+        self.agent_hops = 0
 
     @property
     def is_closed(self) -> bool:
-        return self.manually_closed or self.round_count >= self.max_rounds
+        return self.manually_closed or (self.max_rounds > 0 and self.round_count >= self.max_rounds)
 
-    def add_message(self, sender: str, content: str, mentions: list[str], role: Optional[str] = None) -> dict:
+    @property
+    def tail_start(self) -> int:
+        """Absolute index of ``self.messages[0]``."""
+        return self.message_count - len(self.messages)
+
+    def add_message(
+        self,
+        sender: str,
+        content: str,
+        mentions: list[str],
+        role: Optional[str] = None,
+        meta: Optional[dict] = None,
+    ) -> dict:
         resolved_role = role or infer_role(sender)
         msg_obj = {
             "sender": sender,
             "role": resolved_role,
             "content": content,
             "mentions": mentions,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": _utcnow(),
         }
+        if meta:
+            msg_obj["meta"] = meta
         self.messages.append(msg_obj)
+        if len(self.messages) > self.tail_limit:
+            del self.messages[: len(self.messages) - self.tail_limit]
+        self.message_count += 1
         self.round_count += 1
         self.last_activity = datetime.now(timezone.utc)
         if sender and sender != "system":
             self.participants.add(sender)
+        if resolved_role == "agent":
+            self.agent_senders.add(sender)
+        self.mentioned.update(mentions or [])
         return msg_obj
 
     def snapshot_tuple(self) -> tuple:
@@ -201,7 +287,7 @@ class Thread:
             last_msg = {
                 "sender": m["sender"],
                 "role": m.get("role", infer_role(m["sender"])),
-                "preview": m["content"][:120],
+                "preview": m["content"][:160],
                 "timestamp": m["timestamp"],
             }
         return {
@@ -213,7 +299,7 @@ class Thread:
             "is_closed": self.is_closed,
             "created_at": self.created_at.isoformat(),
             "last_activity": self.last_activity.isoformat(),
-            "message_count": len(self.messages),
+            "message_count": self.message_count,
             "last_message": last_msg,
         }
 
@@ -255,6 +341,14 @@ class ArtifactUploadRequest(BaseModel):
     content_type: str = "application/octet-stream"
 
 
+class UploadInitRequest(BaseModel):
+    filename: str
+    size: int
+    content_type: str = "application/octet-stream"
+    thread_id: Optional[str] = None
+    sha256: Optional[str] = None
+
+
 class CreateApprovalRequest(BaseModel):
     action: str
     summary: str
@@ -266,6 +360,34 @@ class CreateApprovalRequest(BaseModel):
 class DecideApprovalRequest(BaseModel):
     decision: str
     note: str = ""
+    updated_input: Optional[dict] = None
+
+
+class ThreadSettingsRequest(BaseModel):
+    agent: str = ""
+    settings: dict = {}
+    replace: bool = False
+
+
+class AgentTargetRequest(BaseModel):
+    agent: Optional[str] = None
+
+
+class MemoryCreateRequest(BaseModel):
+    content: str
+    title: str = ""
+    scope: str = "global"
+    tags: list[str] = []
+    pinned: bool = False
+    thread_id: Optional[str] = None
+
+
+class MemoryUpdateRequest(BaseModel):
+    content: Optional[str] = None
+    title: Optional[str] = None
+    scope: Optional[str] = None
+    tags: Optional[list[str]] = None
+    pinned: Optional[bool] = None
 
 
 class HubState:
@@ -279,9 +401,12 @@ class HubState:
         self.connected_humans: dict[WebSocket, tuple[str, Principal]] = {}
         self.ws_token_ids: dict[WebSocket, str] = {}
         self.threads: dict[str, Thread] = {}
+        self.thread_settings: dict[str, dict[str, dict]] = {}
         self.thread_waiters: dict[str, list[asyncio.Event]] = defaultdict(list)
         self.approval_waiters: dict[str, list[asyncio.Event]] = defaultdict(list)
         self.approval_worker_requests: dict[str, tuple[str, str]] = {}
+        self.worker_request_approvals: dict[tuple[str, str], str] = {}
+        self.upload_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     @property
     def auth(self) -> AuthManager:
@@ -291,6 +416,9 @@ class HubState:
                 log.info(f"Generated root admin token saved to {self.cfg.admin_token_path}")
             self._auth = AuthManager(admin_token=admin_token, db=self.db)
         return self._auth
+
+    def new_thread(self, thread_id: str, initiator: str, topic: str) -> Thread:
+        return Thread(thread_id, initiator, topic, max_rounds=self.cfg.max_rounds, tail_limit=self.cfg.memory_tail)
 
     def ensure_agent(self, name: str, role: str = "agent", meta: Optional[dict] = None) -> dict:
         clean_meta = sanitize_agent_meta(meta)
@@ -302,12 +430,21 @@ class HubState:
                 "last_seen": time.time(),
                 "stats": AgentStats(self.cfg.max_replies_per_hour),
                 "working": None,
+                "usage": None,
             }
         else:
             self.agents[name]["last_seen"] = time.time()
             if clean_meta:
                 self.agents[name]["meta"].update(clean_meta)
+                if "adapter_caps" not in clean_meta:
+                    self.agents[name]["meta"].pop("adapter_caps", None)
         return self.agents[name]
+
+    def agent_protocol(self, name: str) -> int:
+        try:
+            return int(((self.agents.get(name) or {}).get("meta") or {}).get("protocol") or 0)
+        except (TypeError, ValueError):
+            return 0
 
     def known_mentions_for_message(self, msg_obj: dict) -> list[str]:
         sender = msg_obj.get("sender")
@@ -347,6 +484,11 @@ class HubState:
             if principal and not principal.can_access_agent(name):
                 continue
             online = self.is_agent_online(name)
+            working = info.get("working") if online else None
+            if working:
+                working = {k: v for k, v in working.items() if k != "preview"} | {
+                    "preview": (working.get("preview") or "")[-600:]
+                }
             result[name] = {
                 "online": online,
                 "last_seen": info["last_seen"],
@@ -355,27 +497,24 @@ class HubState:
                 "total_messages": info["stats"].total_messages,
                 "can_reply": info["stats"].can_reply(),
                 "meta": info.get("meta", {}),
-                "working": info.get("working") if online else None,
+                "working": working,
+                "usage": info.get("usage"),
             }
         return result
 
     def can_view_thread(self, principal: Principal, thread: Thread) -> bool:
         if principal.is_admin or "*" in principal.allowed_agents:
             return True
-        agent_participants = {m["sender"] for m in thread.messages if m.get("role") == "agent"}
+        agent_participants = set(thread.agent_senders)
         for p in thread.participants:
             if p in self.agents:
                 agent_participants.add(p)
-        for m in thread.messages:
-            for men in m.get("mentions", []):
-                if not principal.can_access_agent(men):
-                    return False
+        for men in thread.mentioned:
+            if not principal.can_access_agent(men):
+                return False
         if any(not principal.can_access_agent(a) for a in agent_participants):
             return False
-        return (
-            any(principal.can_access_agent(a) for a in agent_participants)
-            or principal.name in thread.participants
-        )
+        return any(principal.can_access_agent(a) for a in agent_participants) or principal.name in thread.participants
 
     def notify_thread_waiters(self, thread_id: str) -> None:
         for ev in list(self.thread_waiters.get(thread_id, [])):
@@ -408,6 +547,37 @@ class HubState:
             bool(target_agent) and principal.can_access_agent(target_agent)
         )
 
+    def can_view_memory(self, principal: Principal, memory: dict) -> bool:
+        if principal.is_admin or "*" in principal.allowed_agents:
+            return True
+        scope = memory.get("scope") or "global"
+        if scope.startswith("agent:"):
+            return principal.can_access_agent(scope[6:])
+        if scope.startswith("thread:"):
+            t = self.threads.get(scope[7:])
+            return bool(t and self.can_view_thread(principal, t))
+        return True
+
+    # ── settings & memories ───────────────────────────────────────────
+    def effective_settings(self, thread_id: str, agent: str) -> dict:
+        per_thread = self.thread_settings.get(thread_id) or {}
+        out = dict(per_thread.get("") or {})
+        out.update(per_thread.get(agent) or {})
+        return out
+
+    async def memories_for(self, agent: str, thread_id: str, project: str = "") -> list[dict]:
+        if self.cfg.inject_memories <= 0:
+            return []
+        scopes = ["global", f"agent:{agent}", f"thread:{thread_id}"]
+        if project:
+            scopes.append(f"project:{normalize_memory_scope('project:' + project)[8:]}")
+        rows = await self.db.run(self.db.list_memories_sync, scopes, "", self.cfg.inject_memories)
+        return [
+            {"id": r["id"], "scope": r["scope"], "title": r["title"], "content": r["content"][:4000]}
+            for r in rows
+        ]
+
+    # ── persistence ───────────────────────────────────────────────────
     async def save_thread(self, thread: Thread) -> None:
         await self.db.run(self.db.save_thread_sync, thread.snapshot_tuple())
 
@@ -417,36 +587,37 @@ class HubState:
         return msg_id
 
     def load_threads_from_db(self) -> None:
-        rows = self.db.load_threads_sync()
+        rows = self.db.load_threads_sync(self.cfg.memory_tail)
         for row in rows:
-            t = Thread(row["id"], "", row["topic"], max_rounds=self.cfg.max_rounds)
+            t = self.new_thread(row["id"], "", row["topic"])
             t.participants = set(row["participants"])
             t.round_count = row["round_count"]
             t.manually_closed = row["is_closed"]
             t.created_at = datetime.fromisoformat(row["created_at"])
             t.last_activity = datetime.fromisoformat(row["last_activity"])
             t.messages = row["messages"]
+            t.message_count = row["message_count"]
+            t.agent_senders = set(row["agent_senders"])
+            t.mentioned = set(row["mentioned"])
             self.threads[t.id] = t
+        self.thread_settings = self.db.load_all_thread_settings_sync()
         log.info(f"Loaded {len(self.threads)} threads from SQLite")
 
-    async def send_to_agents_and_humans(
+    async def messages_since(self, thread: Thread, index: int) -> list[dict]:
+        index = max(0, index)
+        if index >= thread.tail_start:
+            return thread.messages[index - thread.tail_start :]
+        return await self.db.run(self.db.get_messages_from_sync, thread.id, index, 100000)
+
+    # ── fan-out ───────────────────────────────────────────────────────
+    async def send_to_humans(
         self,
         payload_obj: dict,
         thread: Optional[Thread] = None,
         agent_scope: Optional[str] = None,
     ) -> None:
-        payload = json.dumps(payload_obj, ensure_ascii=False)
-        dead_agents = []
-        for ws in list(self.connected_agents.keys()):
-            try:
-                await ws.send_text(payload)
-            except Exception:
-                dead_agents.append(ws)
-        for ws in dead_agents:
-            self.connected_agents.pop(ws, None)
-            self.ws_token_ids.pop(ws, None)
-
-        dead_humans = []
+        payload = json.dumps(payload_obj, ensure_ascii=False, default=str)
+        dead = []
         for ws, (_, principal) in list(self.connected_humans.items()):
             if agent_scope and not principal.can_access_agent(agent_scope):
                 continue
@@ -455,17 +626,28 @@ class HubState:
             try:
                 await ws.send_text(payload)
             except Exception:
-                dead_humans.append(ws)
-        for ws in dead_humans:
+                dead.append(ws)
+        for ws in dead:
             self.connected_humans.pop(ws, None)
             self.ws_token_ids.pop(ws, None)
 
+    # Back-compat alias: UI events only go to humans now (agents never used them).
+    send_to_agents_and_humans = send_to_humans
+
+    async def send_to_agent(self, agent: str, payload_obj: dict) -> bool:
+        ws = self.get_agent_ws(agent)
+        if not ws:
+            return False
+        try:
+            await ws.send_text(json.dumps(payload_obj, ensure_ascii=False, default=str))
+            return True
+        except Exception as exc:
+            log.warning(f"send to agent {agent} failed: {exc}")
+            return False
+
     async def broadcast_agents_update(self) -> None:
         dead_agents = []
-        agent_payload = json.dumps(
-            {"type": "agents_update", "agents": self.build_agents_snapshot()},
-            ensure_ascii=False,
-        )
+        agent_payload = json.dumps({"type": "agents_update", "agents": self.build_agents_snapshot()}, ensure_ascii=False)
         for ws in list(self.connected_agents.keys()):
             try:
                 await ws.send_text(agent_payload)
@@ -478,8 +660,7 @@ class HubState:
         dead_humans = []
         for ws, (_, principal) in list(self.connected_humans.items()):
             human_payload = json.dumps(
-                {"type": "agents_update", "agents": self.build_agents_snapshot(principal)},
-                ensure_ascii=False,
+                {"type": "agents_update", "agents": self.build_agents_snapshot(principal)}, ensure_ascii=False
             )
             try:
                 await ws.send_text(human_payload)
@@ -499,11 +680,10 @@ class HubState:
         thread: Optional[Thread] = None,
         stream_id: Optional[str] = None,
         msg_id: Optional[str] = None,
+        meta: Optional[dict] = None,
     ) -> None:
         target_thread = thread or (self.threads.get(thread_id) if thread_id else None)
-        known_mentions = self.known_mentions_for_message(
-            {"sender": sender, "content": content, "mentions": mentions}
-        )
+        known_mentions = self.known_mentions_for_message({"sender": sender, "content": content, "mentions": mentions})
         payload = {
             "type": "broadcast",
             "sender": sender,
@@ -511,51 +691,67 @@ class HubState:
             "content": content,
             "mentions": known_mentions,
             "thread_id": thread_id,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": _utcnow(),
         }
         if msg_id is not None:
             payload["id"] = msg_id
         if stream_id:
             payload["stream_id"] = stream_id
-        await self.send_to_agents_and_humans(payload, thread=target_thread)
+        if meta:
+            payload["meta"] = meta
+        await self.send_to_humans(payload, thread=target_thread)
+
+    async def system_note(self, thread: Thread, text: str, persist: bool = False) -> None:
+        """Post a system line to a thread (persisted only when ``persist``)."""
+        if persist:
+            msg_obj = thread.add_message("system", text, [], role="system")
+            await self.save_thread_and_message(thread, msg_obj)
+            await self.broadcast_message("system", text, [], thread.id, role="system", thread=thread, msg_id=msg_obj.get("id"))
+        else:
+            await self.broadcast_message("system", text, [], thread.id, role="system", thread=thread)
 
     async def broadcast_thread_update(self, thread: Thread) -> None:
-        await self.send_to_agents_and_humans(
-            {"type": "thread_update", "thread": thread.to_dict()},
-            thread=thread,
-        )
+        await self.send_to_humans({"type": "thread_update", "thread": thread.to_dict()}, thread=thread)
 
     async def deliver_to_agents(self, sender: str, content: str, mentions: list[str], thread: Thread) -> list[str]:
         delivered = []
-        recent_msgs = thread.messages[-self.cfg.recent_context_limit :]
-        thread_artifacts = await self.db.run(self.db.list_artifacts_sync, thread.id)
+        recent_msgs = [_strip_meta(m) for m in thread.messages[-self.cfg.recent_context_limit :]]
+        thread_artifacts = await self.db.run(self.db.list_artifacts_sync, thread.id, 50)
         for mentioned in mentions:
             if mentioned == sender:
                 continue
             ws = self.get_agent_ws(mentioned)
-            if ws and self.is_agent_online(mentioned):
-                try:
-                    await ws.send_text(
-                        json.dumps(
-                            {
-                                "type": "message_for_you",
-                                "thread_id": thread.id,
-                                "sender": sender,
-                                "content": content,
-                                "mentions": mentions,
-                                "timestamp": datetime.now(timezone.utc).isoformat(),
-                                "thread_info": thread.to_dict(),
-                                "recent_messages": recent_msgs,
-                                "thread_artifacts": thread_artifacts[-10:],
-                            },
-                            ensure_ascii=False,
-                        )
+            if not (ws and self.is_agent_online(mentioned)):
+                continue
+            settings = self.effective_settings(thread.id, mentioned)
+            memories = await self.memories_for(mentioned, thread.id, settings.get("project", ""))
+            run_id = f"run_{int(time.time())}_{secrets.token_hex(4)}"
+            try:
+                await ws.send_text(
+                    json.dumps(
+                        {
+                            "type": "message_for_you",
+                            "thread_id": thread.id,
+                            "run_id": run_id,
+                            "sender": sender,
+                            "content": content,
+                            "mentions": mentions,
+                            "timestamp": _utcnow(),
+                            "thread_info": thread.to_dict(),
+                            "recent_messages": recent_msgs,
+                            "thread_artifacts": thread_artifacts,
+                            "settings": settings,
+                            "memories": memories,
+                        },
+                        ensure_ascii=False,
+                        default=str,
                     )
-                    if mentioned in self.agents:
-                        self.agents[mentioned]["stats"].total_messages += 1
-                    delivered.append(mentioned)
-                except Exception as exc:
-                    log.error(f"Failed delivering to {mentioned}: {exc}")
+                )
+                if mentioned in self.agents:
+                    self.agents[mentioned]["stats"].total_messages += 1
+                delivered.append(mentioned)
+            except Exception as exc:
+                log.error(f"Failed delivering to {mentioned}: {exc}")
         return delivered
 
     async def handle_message(
@@ -565,14 +761,9 @@ class HubState:
         sender_role: Optional[str] = None,
         principal: Optional[Principal] = None,
     ) -> dict:
-        content = (msg.get("content") or "").strip()
+        content = (msg.get("content") or "").strip()[: self.cfg.max_message_chars]
         if not content:
-            return {
-                "thread_id": msg.get("thread_id"),
-                "delivered": [],
-                "denied_mentions": [],
-                "message_index": 0,
-            }
+            return {"thread_id": msg.get("thread_id"), "delivered": [], "denied_mentions": [], "message_index": 0}
 
         resolved_role = sender_role or infer_role(sender)
         raw_mentions = msg.get("mentions") or extract_mentions(content)
@@ -592,39 +783,30 @@ class HubState:
                 raise HTTPException(status_code=403, detail="Thread outside token ACL scope")
         else:
             thread_id = thread_id or f"thread-{int(time.time())}-{secrets.token_hex(3)}"
-            thread = Thread(thread_id, sender, make_topic(content), max_rounds=self.cfg.max_rounds)
+            thread = self.new_thread(thread_id, sender, make_topic(content))
             self.threads[thread_id] = thread
             await self.save_thread(thread)
             log.info(f"New thread created: {thread_id} by {sender}")
 
         if thread.is_closed:
             await self.broadcast_message(
-                "system",
-                f"[线程已关闭] 请新建线程或重新打开 {thread_id}",
-                [],
-                thread_id,
-                role="system",
-                thread=thread,
+                "system", f"[线程已关闭] 请新建线程或重新打开 {thread_id}", [], thread_id, role="system", thread=thread
             )
             return {
                 "thread_id": thread_id,
                 "delivered": [],
                 "denied_mentions": denied_mentions,
-                "message_index": len(thread.messages),
+                "message_index": thread.message_count,
             }
 
+        if resolved_role in ("human", "mcp"):
+            thread.agent_hops = 0
         msg_obj = thread.add_message(sender, content, allowed_mentions, role=resolved_role)
         await self.save_thread_and_message(thread, msg_obj)
-        message_index = len(thread.messages)
+        message_index = thread.message_count
 
         await self.broadcast_message(
-            sender,
-            content,
-            allowed_mentions,
-            thread_id,
-            role=resolved_role,
-            thread=thread,
-            msg_id=msg_obj.get("id"),
+            sender, content, allowed_mentions, thread_id, role=resolved_role, thread=thread, msg_id=msg_obj.get("id")
         )
         await self.broadcast_thread_update(thread)
 
@@ -636,9 +818,7 @@ class HubState:
             await self.broadcast_message("system", tip, [], thread_id, role="system", thread=thread)
         elif allowed_mentions and not delivered:
             online_list = [
-                n
-                for n in self.agents
-                if self.is_agent_online(n) and (not principal or principal.can_access_agent(n))
+                n for n in self.agents if self.is_agent_online(n) and (not principal or principal.can_access_agent(n))
             ]
             tip = (
                 f"[提示] 目标 {', '.join('@' + m for m in allowed_mentions)} 当前不在线。"
@@ -654,42 +834,34 @@ class HubState:
         }
 
     async def handle_agent_reply(self, sender: str, msg: dict) -> None:
-        content = (msg.get("content") or "").strip()
+        content = (msg.get("content") or "").strip()[: self.cfg.max_message_chars] or "(无输出)"
         thread_id = msg.get("thread_id")
+        meta = msg.get("meta") if isinstance(msg.get("meta"), dict) else None
         mentions = [m for m in extract_mentions(content) if m != sender]
 
+        rate_limited = False
         if sender in self.agents:
             self.agents[sender]["working"] = None
-            await self.send_to_agents_and_humans(
+            await self.send_to_humans(
                 {
                     "type": "agent_status",
                     "agent": sender,
                     "state": "idle",
                     "thread_id": thread_id,
                     "detail": "",
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "timestamp": _utcnow(),
                 },
                 agent_scope=sender,
             )
-            stats = self.agents[sender]["stats"]
-            if not stats.can_reply():
-                log.warning(f"Rate limited: {sender}")
-                await self.broadcast_message(
-                    "system",
-                    f"[限流] @{sender} 超过每小时 {self.cfg.max_replies_per_hour} 条回复上限",
-                    [],
-                    thread_id,
-                    role="system",
-                )
-                return
+            rate_limited = not self.agents[sender]["stats"].can_reply()
 
         thread = self.threads.get(thread_id) if thread_id else None
         if not thread:
             thread_id = thread_id or f"thread-{int(time.time())}-{secrets.token_hex(3)}"
-            thread = Thread(thread_id, sender, make_topic(content), max_rounds=self.cfg.max_rounds)
+            thread = self.new_thread(thread_id, sender, make_topic(content))
             self.threads[thread_id] = thread
 
-        msg_obj = thread.add_message(sender, content, mentions, role="agent")
+        msg_obj = thread.add_message(sender, content, mentions, role="agent", meta=meta)
         if sender in self.agents:
             self.agents[sender]["stats"].record_reply()
         await self.save_thread_and_message(thread, msg_obj)
@@ -703,22 +875,33 @@ class HubState:
             thread=thread,
             stream_id=msg.get("stream_id"),
             msg_id=msg_obj.get("id"),
+            meta=meta,
         )
         await self.broadcast_thread_update(thread)
         self.notify_thread_waiters(thread_id)
 
         if thread.is_closed:
-            await self.broadcast_message(
-                "system",
-                f"[熔断] 线程 {thread_id} 已达最大轮数 ({self.cfg.max_rounds})，自动关闭",
-                [],
-                thread_id,
-                role="system",
-                thread=thread,
+            if not thread.manually_closed:
+                await self.system_note(thread, f"[熔断] 线程 {thread_id} 已达最大轮数 ({self.cfg.max_rounds})，自动关闭")
+            return
+        known = [m for m in mentions if m in self.agents]
+        if not known:
+            return
+        if rate_limited:
+            await self.system_note(
+                thread,
+                f"[限流] @{sender} 本小时回复已超过 {self.cfg.max_replies_per_hour} 条：回复已保存，但暂停自动转交给其他节点。",
             )
             return
-
-        await self.deliver_to_agents(sender, content, mentions, thread)
+        if self.cfg.max_agent_hops > 0 and thread.agent_hops >= self.cfg.max_agent_hops:
+            await self.system_note(
+                thread,
+                f"[接力上限] 节点之间已连续自动转交 {thread.agent_hops} 次，已暂停自动转发；你发一条消息即可重置计数并继续。",
+            )
+            return
+        delivered = await self.deliver_to_agents(sender, content, known, thread)
+        if delivered:
+            thread.agent_hops += 1
 
     async def revoke_ws_for_token(self, token_id: str) -> None:
         targets = [ws for ws, tid in list(self.ws_token_ids.items()) if tid == token_id]
@@ -729,6 +912,51 @@ class HubState:
             except Exception:
                 pass
 
+    # ── artifacts ─────────────────────────────────────────────────────
+    async def register_artifact_file(
+        self,
+        disk_path: str,
+        filename: str,
+        content_type: str,
+        thread: Optional[Thread],
+        uploader: str,
+        size: int,
+        sha256: str,
+    ) -> dict:
+        artifact_id = f"art_{int(time.time())}_{secrets.token_hex(4)}"
+        os.makedirs(self.cfg.artifacts_dir, exist_ok=True)
+        shutil.move(disk_path, os.path.join(self.cfg.artifacts_dir, artifact_id))
+        meta = await self.db.run(
+            self.db.insert_artifact_sync,
+            artifact_id,
+            thread.id if thread else None,
+            uploader,
+            filename,
+            (content_type or "application/octet-stream")[:120],
+            size,
+            sha256,
+        )
+        await self.send_to_humans({"type": "artifact_added", "artifact": meta}, thread=thread)
+        if thread:
+            await self.broadcast_message(
+                "system",
+                f"[附件] {uploader} 上传了 {filename} ({size} B)",
+                [],
+                thread.id,
+                role="system",
+                thread=thread,
+            )
+        return meta
+
+
+def _safe_inline_type(content_type: str) -> Optional[str]:
+    base = (content_type or "").split(";")[0].strip().lower()
+    if base in INLINE_SAFE_TYPES:
+        return base
+    if any(base.startswith(p) for p in TEXT_LIKE_TYPES):
+        return "text/plain"
+    return None
+
 
 def create_app(config: Optional[HubConfig] = None) -> FastAPI:
     cfg = config or HubConfig.from_env()
@@ -736,6 +964,7 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
 
     async def heartbeat_checker():
         prev_online: set[str] = set()
+        last_cleanup = 0.0
         while True:
             await asyncio.sleep(20)
             cur_online = {name for name in state.agents if state.is_agent_online(name)}
@@ -745,6 +974,18 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
                         state.agents[offline_name]["working"] = None
                 prev_online = cur_online
                 await state.broadcast_agents_update()
+            if time.time() - last_cleanup > 3600:
+                last_cleanup = time.time()
+                try:
+                    cutoff = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+                    for uid in await state.db.run(state.db.stale_uploads_sync, cutoff):
+                        await state.db.run(state.db.delete_upload_sync, uid)
+                        try:
+                            os.remove(os.path.join(cfg.uploads_dir, uid))
+                        except OSError:
+                            pass
+                except Exception as exc:
+                    log.warning(f"upload cleanup failed: {exc}")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -772,6 +1013,14 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
     async def require_admin(request: Request) -> Principal:
         return await state.auth.require_admin(request)
 
+    def get_visible_thread(thread_id: str, principal: Principal) -> Thread:
+        t = state.threads.get(thread_id)
+        if not t:
+            raise HTTPException(status_code=404, detail="Thread not found")
+        if not state.can_view_thread(principal, t):
+            raise HTTPException(status_code=403, detail="Thread outside token ACL scope")
+        return t
+
     @app.get("/health")
     async def health():
         return {"ok": True, "name": "agentloom", "version": __version__}
@@ -779,6 +1028,19 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
     @app.get("/")
     async def root():
         return FileResponse(str(STATIC_DIR / "index.html"), headers=INDEX_SECURITY_HEADERS)
+
+    @app.get("/api/config")
+    async def public_config(_p: Principal = Depends(require_operator)):
+        return {
+            "version": __version__,
+            "max_rounds": cfg.max_rounds,
+            "max_replies_per_hour": cfg.max_replies_per_hour,
+            "max_agent_hops": cfg.max_agent_hops,
+            "max_artifact_mb": cfg.max_artifact_mb,
+            "upload_chunk_mb": cfg.upload_chunk_mb,
+            "max_message_chars": cfg.max_message_chars,
+            "memory_fts": state.db.fts_enabled,
+        }
 
     login_limiter = LoginRateLimiter()
 
@@ -801,21 +1063,13 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         return {"tokens": await state.auth.list_tokens()}
 
     @app.post("/api/tokens")
-    async def api_create_token(
-        req: CreateTokenRequest,
-        request: Request,
-        _admin: Principal = Depends(require_admin),
-    ):
+    async def api_create_token(req: CreateTokenRequest, request: Request, _admin: Principal = Depends(require_admin)):
         record = await state.auth.create_token(req.name, req.role, req.allowed_agents)
         base_url = str(request.base_url).rstrip("/")
         if req.role == "operator":
             record["mcp_config"] = build_mcp_config_snippet(base_url, record["token"], sender=req.name)
         elif req.role == "worker":
-            node_hint = (
-                req.allowed_agents[0]
-                if req.allowed_agents and req.allowed_agents[0] != "*"
-                else "my-node"
-            )
+            node_hint = req.allowed_agents[0] if req.allowed_agents and req.allowed_agents[0] != "*" else "my-node"
             record["worker_command"] = build_worker_command(base_url, record["token"], name=node_hint)
         return record
 
@@ -836,47 +1090,28 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
     async def get_status(principal: Principal = Depends(require_operator)):
         visible_threads = [t for t in state.threads.values() if state.can_view_thread(principal, t)]
         return {
-            "server_time": datetime.now(timezone.utc).isoformat(),
+            "server_time": _utcnow(),
             "agents": state.build_agents_snapshot(principal),
             "active_threads": len([t for t in visible_threads if not t.is_closed]),
             "closed_threads": len([t for t in visible_threads if t.is_closed]),
         }
 
     @app.post("/api/agents/{agent_name}/control")
-    async def control_agent(
-        agent_name: str,
-        req: ControlRequest,
-        _admin: Principal = Depends(require_admin),
-    ):
+    async def control_agent(agent_name: str, req: ControlRequest, _admin: Principal = Depends(require_admin)):
         action = (req.action or "").strip()
         if action not in ("restart",):
             raise HTTPException(status_code=400, detail=f"Unsupported action: {action}")
         if agent_name not in state.agents:
             raise HTTPException(status_code=404, detail=f"Agent not found: {agent_name}")
-        ws = state.get_agent_ws(agent_name)
-        if not ws or not state.is_agent_online(agent_name):
+        if not state.is_agent_online(agent_name):
             raise HTTPException(status_code=409, detail=f"Agent is offline: {agent_name}")
-        try:
-            await ws.send_text(
-                json.dumps(
-                    {
-                        "type": "control",
-                        "action": action,
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
-                    },
-                    ensure_ascii=False,
-                )
-            )
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Failed sending control to {agent_name}: {exc}")
+        ok = await state.send_to_agent(agent_name, {"type": "control", "action": action, "timestamp": _utcnow()})
+        if not ok:
+            raise HTTPException(status_code=502, detail=f"Failed sending control to {agent_name}")
         return {"ok": True, "agent": agent_name, "action": action}
 
     @app.patch("/api/agents/{agent_name}/meta")
-    async def update_agent_meta(
-        agent_name: str,
-        req: UpdateAgentMetaRequest,
-        _admin: Principal = Depends(require_admin),
-    ):
+    async def update_agent_meta(agent_name: str, req: UpdateAgentMetaRequest, _admin: Principal = Depends(require_admin)):
         if agent_name not in state.agents:
             raise HTTPException(status_code=404, detail=f"Agent not found: {agent_name}")
         meta = state.agents[agent_name].setdefault("meta", {})
@@ -908,40 +1143,43 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         before: Optional[str] = None,
         principal: Principal = Depends(require_operator),
     ):
-        t = state.threads.get(thread_id)
-        if not t:
-            raise HTTPException(status_code=404, detail="Thread not found")
-        if not state.can_view_thread(principal, t):
-            raise HTTPException(status_code=403, detail="Thread outside token ACL scope")
-        safe_limit = max(1, min(limit, 500))
+        t = get_visible_thread(thread_id, principal)
+        safe_limit = max(1, min(limit, 1000))
         if before is not None:
             idx = next((i for i, m in enumerate(t.messages) if str(m.get("id")) == str(before)), None)
-            if idx is None:
-                raise HTTPException(status_code=404, detail="Message not found")
-            start = max(0, idx - safe_limit)
-            msgs = t.messages[start:idx]
-            has_more = start > 0
+            if idx is not None and idx - safe_limit >= 0:
+                msgs = t.messages[idx - safe_limit : idx]
+                has_more = (idx - safe_limit) > 0 or t.tail_start > 0
+            else:
+                try:
+                    before_id = int(before)
+                except ValueError:
+                    raise HTTPException(status_code=404, detail="Message not found")
+                msgs, has_more = await state.db.run(state.db.get_messages_before_sync, thread_id, before_id, safe_limit)
         elif since_index is not None:
-            msgs = t.messages[max(0, since_index) :]
+            msgs = await state.messages_since(t, since_index)
             has_more = False
         else:
-            msgs = t.messages[-safe_limit:]
-            has_more = len(t.messages) > safe_limit
+            if safe_limit <= len(t.messages):
+                msgs = t.messages[-safe_limit:]
+            else:
+                msgs = await state.db.run(
+                    state.db.get_messages_from_sync, thread_id, max(0, t.message_count - safe_limit), safe_limit
+                )
+            has_more = t.message_count > len(msgs)
         artifacts = await state.db.run(state.db.list_artifacts_sync, thread_id)
-        serialized_msgs = [state.serialize_message(m) for m in msgs]
-        return {**t.to_dict(), "messages": serialized_msgs, "artifacts": artifacts, "has_more": has_more}
+        serialized = [state.serialize_message(m) for m in msgs]
+        return {
+            **t.to_dict(),
+            "messages": serialized,
+            "artifacts": artifacts,
+            "has_more": has_more,
+            "settings": state.thread_settings.get(thread_id) or {},
+        }
 
     @app.patch("/api/threads/{thread_id}")
-    async def rename_thread(
-        thread_id: str,
-        req: RenameThreadRequest,
-        principal: Principal = Depends(require_operator),
-    ):
-        t = state.threads.get(thread_id)
-        if not t:
-            raise HTTPException(status_code=404, detail="Thread not found")
-        if not state.can_view_thread(principal, t):
-            raise HTTPException(status_code=403, detail="Thread outside token ACL scope")
+    async def rename_thread(thread_id: str, req: RenameThreadRequest, principal: Principal = Depends(require_operator)):
+        t = get_visible_thread(thread_id, principal)
         new_topic = req.topic.strip()[:120]
         if not new_topic:
             raise HTTPException(status_code=400, detail="Topic cannot be empty")
@@ -951,17 +1189,27 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         await state.broadcast_thread_update(t)
         return {"ok": True, "thread": t.to_dict()}
 
+    @app.delete("/api/threads/{thread_id}")
+    async def delete_thread(thread_id: str, principal: Principal = Depends(require_operator)):
+        t = get_visible_thread(thread_id, principal)
+        for agent in list(state.agents):
+            w = state.agents[agent].get("working") or {}
+            if w.get("thread_id") == thread_id:
+                await state.send_to_agent(agent, {"type": "run_cancel", "thread_id": thread_id})
+        art_ids = await state.db.run(state.db.delete_thread_sync, thread_id)
+        for aid in art_ids:
+            try:
+                os.remove(os.path.join(cfg.artifacts_dir, aid))
+            except OSError:
+                pass
+        state.threads.pop(thread_id, None)
+        state.thread_settings.pop(thread_id, None)
+        await state.send_to_humans({"type": "thread_deleted", "thread_id": thread_id})
+        return {"ok": True, "deleted_artifacts": len(art_ids)}
+
     @app.post("/api/thread/{thread_id}/close")
-    async def close_thread(
-        thread_id: str,
-        reason: str = "manual",
-        principal: Principal = Depends(require_operator),
-    ):
-        t = state.threads.get(thread_id)
-        if not t:
-            raise HTTPException(status_code=404, detail="Thread not found")
-        if not state.can_view_thread(principal, t):
-            raise HTTPException(status_code=403, detail="Thread outside token ACL scope")
+    async def close_thread(thread_id: str, reason: str = "manual", principal: Principal = Depends(require_operator)):
+        t = get_visible_thread(thread_id, principal)
         t.manually_closed = True
         await state.save_thread(t)
         await state.broadcast_message("system", f"[线程已关闭] ({reason})", [], thread_id, role="system", thread=t)
@@ -970,18 +1218,100 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
 
     @app.post("/api/thread/{thread_id}/reopen")
     async def reopen_thread(thread_id: str, principal: Principal = Depends(require_operator)):
-        t = state.threads.get(thread_id)
-        if not t:
-            raise HTTPException(status_code=404, detail="Thread not found")
-        if not state.can_view_thread(principal, t):
-            raise HTTPException(status_code=403, detail="Thread outside token ACL scope")
+        t = get_visible_thread(thread_id, principal)
         t.manually_closed = False
-        if t.round_count >= state.cfg.max_rounds:
-            t.round_count = max(0, state.cfg.max_rounds - 10)
+        if cfg.max_rounds > 0 and t.round_count >= cfg.max_rounds:
+            t.round_count = max(0, cfg.max_rounds - 10)
+        t.agent_hops = 0
         await state.save_thread(t)
         await state.broadcast_message("system", "[线程已重新打开]", [], thread_id, role="system", thread=t)
         await state.broadcast_thread_update(t)
         return {"ok": True}
+
+    @app.get("/api/threads/{thread_id}/settings")
+    async def get_thread_settings(thread_id: str, principal: Principal = Depends(require_operator)):
+        t = get_visible_thread(thread_id, principal)
+        caps = {
+            name: (info.get("meta") or {}).get("adapter_caps")
+            for name, info in state.agents.items()
+            if principal.can_access_agent(name) and (info.get("meta") or {}).get("adapter_caps")
+        }
+        return {"thread_id": t.id, "settings": state.thread_settings.get(t.id) or {}, "agent_caps": caps}
+
+    @app.put("/api/threads/{thread_id}/settings")
+    async def put_thread_settings(thread_id: str, req: ThreadSettingsRequest, principal: Principal = Depends(require_operator)):
+        t = get_visible_thread(thread_id, principal)
+        agent = (req.agent or "").strip()
+        if agent and not principal.can_access_agent(agent):
+            raise HTTPException(status_code=403, detail=f"Node '{agent}' outside token ACL scope")
+        incoming = clean_settings(req.settings)
+        per_thread = state.thread_settings.setdefault(t.id, {})
+        current = {} if req.replace else dict(per_thread.get(agent) or {})
+        for key in SETTINGS_KEYS:
+            if key in (req.settings or {}):
+                if key in incoming:
+                    current[key] = incoming[key]
+                else:
+                    current.pop(key, None)
+        per_thread[agent] = current
+        await state.db.run(state.db.put_thread_settings_sync, t.id, agent, current)
+        await state.send_to_humans(
+            {"type": "thread_settings", "thread_id": t.id, "agent": agent, "settings": current}, thread=t
+        )
+        targets = [agent] if agent else [a for a in state.agents if a in t.participants]
+        for name in targets:
+            if state.is_agent_online(name):
+                await state.send_to_agent(
+                    name,
+                    {"type": "settings_update", "thread_id": t.id, "settings": state.effective_settings(t.id, name)},
+                )
+        return {"ok": True, "agent": agent, "settings": current}
+
+    @app.post("/api/threads/{thread_id}/interrupt")
+    async def interrupt_thread(thread_id: str, req: AgentTargetRequest, principal: Principal = Depends(require_operator)):
+        t = get_visible_thread(thread_id, principal)
+        targets = []
+        for name, info in state.agents.items():
+            if req.agent and name != req.agent:
+                continue
+            if not principal.can_access_agent(name):
+                continue
+            w = info.get("working") or {}
+            if req.agent or w.get("thread_id") == t.id:
+                if await state.send_to_agent(name, {"type": "run_cancel", "thread_id": t.id}):
+                    targets.append(name)
+        if targets:
+            await state.broadcast_message(
+                "system", f"[中断] 已请求 {', '.join('@' + n for n in targets)} 停止当前任务", [], t.id, role="system", thread=t
+            )
+        return {"ok": True, "agents": targets}
+
+    @app.post("/api/threads/{thread_id}/reset_session")
+    async def reset_session(thread_id: str, req: AgentTargetRequest, principal: Principal = Depends(require_operator)):
+        t = get_visible_thread(thread_id, principal)
+        name = (req.agent or "").strip()
+        if not name or not principal.can_access_agent(name):
+            raise HTTPException(status_code=400, detail="agent is required")
+        ok = await state.send_to_agent(name, {"type": "session_reset", "thread_id": t.id})
+        if not ok:
+            raise HTTPException(status_code=409, detail=f"Agent is offline: {name}")
+        await state.system_note(t, f"[新会话] @{name} 在本线程的上下文已清空，下一条消息将开启新会话", persist=True)
+        return {"ok": True}
+
+    @app.get("/api/search")
+    async def search(q: str, limit: int = 50, principal: Principal = Depends(require_operator)):
+        q = (q or "").strip()
+        if len(q) < 2:
+            return {"results": []}
+        visible = None
+        if not (principal.is_admin or "*" in principal.allowed_agents):
+            visible = [t.id for t in state.threads.values() if state.can_view_thread(principal, t)]
+        rows = await state.db.run(state.db.search_messages_sync, q, visible, max(1, min(limit, 200)))
+        for r in rows:
+            t = state.threads.get(r["thread_id"])
+            r["topic"] = t.topic if t else ""
+            r["content"] = r["content"][:400]
+        return {"results": rows}
 
     @app.post("/api/send")
     async def api_send(req: SendRequest, principal: Principal = Depends(require_operator)):
@@ -1000,12 +1330,12 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         if req.wait_for_reply and thread_id and delivered:
             t = state.threads.get(thread_id)
             if t:
-                deadline = time.time() + max(5, min(req.timeout, 600))
+                deadline = time.time() + max(5, min(req.timeout, cfg.send_wait_max))
                 ev = asyncio.Event()
                 state.thread_waiters[thread_id].append(ev)
                 try:
                     while time.time() < deadline:
-                        new_msgs = [m for m in t.messages[message_index:] if m["sender"] in delivered]
+                        new_msgs = [m for m in await state.messages_since(t, message_index) if m["sender"] in delivered]
                         if new_msgs:
                             replies = new_msgs
                             break
@@ -1031,21 +1361,21 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         }
 
     # ── Artifacts Transfer ────────────────────────────────────────────
-    @app.post("/api/artifacts")
-    async def upload_artifact(
-        req: ArtifactUploadRequest,
-        principal: Principal = Depends(require_authenticated),
-    ):
-        clean_name = sanitize_filename(req.filename)
-        tid = (req.thread_id or "").strip() or None
-        target_thread: Optional[Thread] = None
-        if tid:
-            target_thread = state.threads.get(tid)
-            if not target_thread:
-                raise HTTPException(status_code=404, detail="Thread not found")
-            if principal.is_operator and not state.can_view_thread(principal, target_thread):
-                raise HTTPException(status_code=403, detail="Thread outside token ACL scope")
+    def resolve_upload_thread(tid: Optional[str], principal: Principal) -> Optional[Thread]:
+        tid = (tid or "").strip() or None
+        if not tid:
+            return None
+        target = state.threads.get(tid)
+        if not target:
+            raise HTTPException(status_code=404, detail="Thread not found")
+        if principal.is_operator and not state.can_view_thread(principal, target):
+            raise HTTPException(status_code=403, detail="Thread outside token ACL scope")
+        return target
 
+    @app.post("/api/artifacts")
+    async def upload_artifact(req: ArtifactUploadRequest, principal: Principal = Depends(require_authenticated)):
+        clean_name = sanitize_filename(req.filename)
+        target_thread = resolve_upload_thread(req.thread_id, principal)
         if req.content_base64 is not None:
             try:
                 raw_bytes = base64.b64decode(req.content_base64.encode("ascii"), validate=True)
@@ -1055,110 +1385,239 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
             raw_bytes = req.content_text.encode("utf-8")
         else:
             raise HTTPException(status_code=400, detail="Either content_base64 or content_text is required")
-
-        max_bytes = state.cfg.max_artifact_mb * 1024 * 1024
-        if len(raw_bytes) > max_bytes:
-            raise HTTPException(status_code=413, detail=f"Artifact exceeds {state.cfg.max_artifact_mb} MB limit")
-
-        artifact_id = f"art_{int(time.time())}_{secrets.token_hex(4)}"
-        sha256 = hashlib.sha256(raw_bytes).hexdigest()
-        os.makedirs(state.cfg.artifacts_dir, exist_ok=True)
-        disk_path = os.path.join(state.cfg.artifacts_dir, artifact_id)
-        with open(disk_path, "wb") as f:
+        if len(raw_bytes) > cfg.max_artifact_mb * 1024 * 1024:
+            raise HTTPException(status_code=413, detail=f"Artifact exceeds {cfg.max_artifact_mb} MB limit")
+        os.makedirs(cfg.uploads_dir, exist_ok=True)
+        tmp_path = os.path.join(cfg.uploads_dir, f"direct_{secrets.token_hex(8)}")
+        with open(tmp_path, "wb") as f:
             f.write(raw_bytes)
-
-        meta = await state.db.run(
-            state.db.insert_artifact_sync,
-            artifact_id,
-            tid,
-            principal.name,
+        meta = await state.register_artifact_file(
+            tmp_path,
             clean_name,
-            (req.content_type or "application/octet-stream")[:120],
+            req.content_type,
+            target_thread,
+            principal.name,
             len(raw_bytes),
-            sha256,
+            hashlib.sha256(raw_bytes).hexdigest(),
         )
-        await state.send_to_agents_and_humans(
-            {"type": "artifact_added", "artifact": meta},
-            thread=target_thread,
-        )
-        if target_thread:
-            await state.broadcast_message(
-                "system",
-                f"[附件] {principal.name} 上传了 {clean_name} ({len(raw_bytes)} B)",
-                [],
-                tid,
-                role="system",
-                thread=target_thread,
-            )
         return {"ok": True, "artifact": meta}
+
+    @app.post("/api/uploads")
+    async def init_upload(req: UploadInitRequest, principal: Principal = Depends(require_authenticated)):
+        size = int(req.size or 0)
+        if size < 0:
+            raise HTTPException(status_code=400, detail="size must be >= 0")
+        if size > cfg.max_artifact_mb * 1024 * 1024:
+            raise HTTPException(status_code=413, detail=f"Artifact exceeds {cfg.max_artifact_mb} MB limit")
+        target_thread = resolve_upload_thread(req.thread_id, principal)
+        upload_id = f"up_{int(time.time())}_{secrets.token_hex(6)}"
+        os.makedirs(cfg.uploads_dir, exist_ok=True)
+        open(os.path.join(cfg.uploads_dir, upload_id), "wb").close()
+        await state.db.run(
+            state.db.insert_upload_sync,
+            {
+                "id": upload_id,
+                "filename": sanitize_filename(req.filename),
+                "content_type": (req.content_type or "application/octet-stream")[:120],
+                "thread_id": target_thread.id if target_thread else None,
+                "uploader": principal.name,
+                "size": size,
+                "sha256": (req.sha256 or "").strip().lower()[:64],
+            },
+        )
+        return {"ok": True, "upload_id": upload_id, "received": 0, "size": size, "chunk_size": cfg.upload_chunk_mb * 1024 * 1024}
+
+    async def get_own_upload(upload_id: str, principal: Principal) -> dict:
+        rec = await state.db.run(state.db.get_upload_sync, upload_id)
+        if not rec:
+            raise HTTPException(status_code=404, detail="Upload not found")
+        if rec["uploader"] != principal.name and not principal.is_admin:
+            raise HTTPException(status_code=403, detail="Not your upload")
+        return rec
+
+    @app.get("/api/uploads/{upload_id}")
+    async def upload_status(upload_id: str, principal: Principal = Depends(require_authenticated)):
+        rec = await get_own_upload(upload_id, principal)
+        return {"upload_id": upload_id, "received": rec["received"], "size": rec["size"], "filename": rec["filename"]}
+
+    @app.put("/api/uploads/{upload_id}")
+    async def upload_chunk(upload_id: str, offset: int, request: Request, principal: Principal = Depends(require_authenticated)):
+        async with state.upload_locks[upload_id]:
+            rec = await get_own_upload(upload_id, principal)
+            if offset != rec["received"]:
+                raise HTTPException(status_code=409, detail={"received": rec["received"]})
+            path = os.path.join(cfg.uploads_dir, upload_id)
+            received = rec["received"]
+            try:
+                with open(path, "r+b") as f:
+                    f.seek(offset)
+                    f.truncate()
+                    async for block in request.stream():
+                        if not block:
+                            continue
+                        if received + len(block) > rec["size"]:
+                            raise HTTPException(status_code=413, detail="Chunk exceeds declared size")
+                        f.write(block)
+                        received += len(block)
+            except FileNotFoundError:
+                raise HTTPException(status_code=410, detail="Upload expired")
+            await state.db.run(state.db.set_upload_received_sync, upload_id, received)
+            return {"ok": True, "received": received, "size": rec["size"]}
+
+    @app.post("/api/uploads/{upload_id}/complete")
+    async def complete_upload(upload_id: str, principal: Principal = Depends(require_authenticated)):
+        async with state.upload_locks[upload_id]:
+            rec = await get_own_upload(upload_id, principal)
+            path = os.path.join(cfg.uploads_dir, upload_id)
+            if rec["received"] != rec["size"] or not os.path.isfile(path):
+                raise HTTPException(status_code=409, detail={"received": rec["received"], "size": rec["size"]})
+
+            def _digest() -> str:
+                h = hashlib.sha256()
+                with open(path, "rb") as f:
+                    for block in iter(lambda: f.read(1024 * 1024), b""):
+                        h.update(block)
+                return h.hexdigest()
+
+            digest = await asyncio.to_thread(_digest)
+            if rec.get("sha256") and rec["sha256"] != digest:
+                raise HTTPException(status_code=422, detail="SHA-256 mismatch; re-upload the file")
+            target_thread = state.threads.get(rec["thread_id"]) if rec.get("thread_id") else None
+            meta = await state.register_artifact_file(
+                path, rec["filename"], rec["content_type"], target_thread, rec["uploader"], rec["size"], digest
+            )
+            await state.db.run(state.db.delete_upload_sync, upload_id)
+        state.upload_locks.pop(upload_id, None)
+        return {"ok": True, "artifact": meta}
+
+    @app.delete("/api/uploads/{upload_id}")
+    async def abort_upload(upload_id: str, principal: Principal = Depends(require_authenticated)):
+        await get_own_upload(upload_id, principal)
+        await state.db.run(state.db.delete_upload_sync, upload_id)
+        try:
+            os.remove(os.path.join(cfg.uploads_dir, upload_id))
+        except OSError:
+            pass
+        return {"ok": True}
 
     @app.get("/api/artifacts")
     async def list_artifacts(
         thread_id: Optional[str] = None,
+        limit: int = 500,
         principal: Principal = Depends(require_operator),
     ):
         tid = (thread_id or "").strip() or None
         if tid:
-            t = state.threads.get(tid)
-            if not t:
-                raise HTTPException(status_code=404, detail="Thread not found")
-            if not state.can_view_thread(principal, t):
-                raise HTTPException(status_code=403, detail="Thread outside token ACL scope")
-        rows = await state.db.run(state.db.list_artifacts_sync, tid)
-        visible = [a for a in rows if state.can_view_artifact(principal, a)]
-        return {"artifacts": visible}
+            get_visible_thread(tid, principal)
+        rows = await state.db.run(state.db.list_artifacts_sync, tid, max(1, min(limit, 5000)))
+        return {"artifacts": [a for a in rows if state.can_view_artifact(principal, a)]}
 
     @app.get("/api/artifacts/{artifact_id}")
-    async def get_artifact_meta(
-        artifact_id: str,
-        principal: Principal = Depends(require_authenticated),
-    ):
+    async def get_artifact_meta(artifact_id: str, principal: Principal = Depends(require_authenticated)):
         art = await state.db.run(state.db.get_artifact_sync, artifact_id)
         if not art:
             raise HTTPException(status_code=404, detail="Artifact not found")
-        if not principal.is_worker or principal.is_operator:
-            if not state.can_view_artifact(principal, art):
-                raise HTTPException(status_code=403, detail="Artifact outside token ACL scope")
+        if (not principal.is_worker or principal.is_operator) and not state.can_view_artifact(principal, art):
+            raise HTTPException(status_code=403, detail="Artifact outside token ACL scope")
         return art
 
     @app.get("/api/artifacts/{artifact_id}/download")
-    async def download_artifact(
-        artifact_id: str,
-        principal: Principal = Depends(require_authenticated),
-    ):
+    async def download_artifact(artifact_id: str, inline: int = 0, principal: Principal = Depends(require_authenticated)):
         art = await state.db.run(state.db.get_artifact_sync, artifact_id)
         if not art:
             raise HTTPException(status_code=404, detail="Artifact not found")
         if principal.role == "operator" and not state.can_view_artifact(principal, art):
             raise HTTPException(status_code=403, detail="Artifact outside token ACL scope")
-        disk_path = os.path.join(state.cfg.artifacts_dir, artifact_id)
+        disk_path = os.path.join(cfg.artifacts_dir, artifact_id)
         if not os.path.isfile(disk_path):
             raise HTTPException(status_code=404, detail="Artifact file missing on disk")
-        return FileResponse(
-            disk_path,
-            media_type="application/octet-stream",
-            filename=art["filename"],
-            headers={"X-Content-Type-Options": "nosniff"},
-        )
+        headers = {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox; default-src 'none'"}
+        inline_type = _safe_inline_type(art.get("content_type") or "") if inline else None
+        if inline_type:
+            media = inline_type + ("; charset=utf-8" if inline_type == "text/plain" else "")
+            return FileResponse(
+                disk_path, media_type=media, filename=art["filename"], content_disposition_type="inline", headers=headers
+            )
+        return FileResponse(disk_path, media_type="application/octet-stream", filename=art["filename"], headers=headers)
+
+    @app.delete("/api/artifacts/{artifact_id}")
+    async def delete_artifact(artifact_id: str, principal: Principal = Depends(require_operator)):
+        art = await state.db.run(state.db.get_artifact_sync, artifact_id)
+        if not art:
+            raise HTTPException(status_code=404, detail="Artifact not found")
+        if not (principal.is_admin or art.get("uploader") == principal.name or state.can_view_artifact(principal, art)):
+            raise HTTPException(status_code=403, detail="Artifact outside token ACL scope")
+        await state.db.run(state.db.delete_artifact_sync, artifact_id)
+        try:
+            os.remove(os.path.join(cfg.artifacts_dir, artifact_id))
+        except OSError:
+            pass
+        t = state.threads.get(art.get("thread_id") or "")
+        await state.send_to_humans({"type": "artifact_deleted", "artifact_id": artifact_id, "thread_id": art.get("thread_id")}, thread=t)
+        return {"ok": True}
+
+    # ── Shared memories ───────────────────────────────────────────────
+    @app.get("/api/memories")
+    async def list_memories(
+        scope: Optional[str] = None,
+        q: str = "",
+        limit: int = 200,
+        principal: Principal = Depends(require_operator),
+    ):
+        scopes = [normalize_memory_scope(s) for s in scope.split(",")] if scope else None
+        rows = await state.db.run(state.db.list_memories_sync, scopes, q, max(1, min(limit, 1000)))
+        return {"memories": [m for m in rows if state.can_view_memory(principal, m)], "fts": state.db.fts_enabled}
+
+    @app.post("/api/memories")
+    async def create_memory(req: MemoryCreateRequest, principal: Principal = Depends(require_operator)):
+        content = (req.content or "").strip()
+        if not content:
+            raise HTTPException(status_code=400, detail="content is required")
+        rec = {
+            "id": f"mem_{int(time.time())}_{secrets.token_hex(4)}",
+            "scope": normalize_memory_scope(req.scope),
+            "title": (req.title or content.splitlines()[0])[:120],
+            "content": content[:50000],
+            "tags": [str(t)[:40] for t in (req.tags or [])][:20],
+            "created_by": principal.name,
+            "thread_id": req.thread_id,
+            "pinned": req.pinned,
+        }
+        if not state.can_view_memory(principal, rec):
+            raise HTTPException(status_code=403, detail="Scope outside token ACL")
+        mem = await state.db.run(state.db.insert_memory_sync, rec)
+        await state.send_to_humans({"type": "memory_updated", "memory": mem})
+        return {"ok": True, "memory": mem}
+
+    @app.patch("/api/memories/{memory_id}")
+    async def update_memory(memory_id: str, req: MemoryUpdateRequest, principal: Principal = Depends(require_operator)):
+        cur = await state.db.run(state.db.get_memory_sync, memory_id)
+        if not cur or not state.can_view_memory(principal, cur):
+            raise HTTPException(status_code=404, detail="Memory not found")
+        fields = {k: v for k, v in req.model_dump().items() if v is not None}
+        if "scope" in fields:
+            fields["scope"] = normalize_memory_scope(fields["scope"])
+        mem = await state.db.run(state.db.update_memory_sync, memory_id, fields)
+        await state.send_to_humans({"type": "memory_updated", "memory": mem})
+        return {"ok": True, "memory": mem}
+
+    @app.delete("/api/memories/{memory_id}")
+    async def delete_memory(memory_id: str, principal: Principal = Depends(require_operator)):
+        cur = await state.db.run(state.db.get_memory_sync, memory_id)
+        if not cur or not state.can_view_memory(principal, cur):
+            raise HTTPException(status_code=404, detail="Memory not found")
+        await state.db.run(state.db.delete_memory_sync, memory_id)
+        await state.send_to_humans({"type": "memory_deleted", "memory_id": memory_id})
+        return {"ok": True}
 
     # ── Human-in-the-Loop Approvals ───────────────────────────────────
     @app.post("/api/approvals")
-    async def create_approval(
-        req: CreateApprovalRequest,
-        principal: Principal = Depends(require_operator),
-    ):
+    async def create_approval(req: CreateApprovalRequest, principal: Principal = Depends(require_operator)):
         tid = (req.thread_id or "").strip() or None
-        target_thread: Optional[Thread] = None
-        if tid:
-            target_thread = state.threads.get(tid)
-            if not target_thread:
-                raise HTTPException(status_code=404, detail="Thread not found")
-            if not state.can_view_thread(principal, target_thread):
-                raise HTTPException(status_code=403, detail="Thread outside token ACL scope")
+        target_thread = get_visible_thread(tid, principal) if tid else None
         target_agent = (req.target_agent or "").strip()
         if target_agent and not principal.can_access_agent(target_agent):
             raise HTTPException(status_code=403, detail=f"Node '{target_agent}' outside token ACL scope")
-
         approval_id = f"apr_{int(time.time())}_{secrets.token_hex(4)}"
         record = await state.db.run(
             state.db.insert_approval_sync,
@@ -1170,10 +1629,8 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
             req.summary.strip()[:500],
             req.payload or {},
         )
-        await state.send_to_agents_and_humans(
-            {"type": "approval_created", "approval": record},
-            thread=target_thread,
-            agent_scope=target_agent or None,
+        await state.send_to_humans(
+            {"type": "approval_created", "approval": record}, thread=target_thread, agent_scope=target_agent or None
         )
         if target_thread:
             await state.broadcast_message(
@@ -1193,14 +1650,10 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         principal: Principal = Depends(require_operator),
     ):
         rows = await state.db.run(state.db.list_approvals_sync, status, thread_id)
-        visible = [a for a in rows if state.can_view_approval(principal, a)]
-        return {"approvals": visible}
+        return {"approvals": [a for a in rows if state.can_view_approval(principal, a)]}
 
     @app.get("/api/approvals/{approval_id}")
-    async def get_approval(
-        approval_id: str,
-        principal: Principal = Depends(require_operator),
-    ):
+    async def get_approval(approval_id: str, principal: Principal = Depends(require_operator)):
         record = await state.db.run(state.db.get_approval_sync, approval_id)
         if not record:
             raise HTTPException(status_code=404, detail="Approval not found")
@@ -1209,27 +1662,31 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         return record
 
     @app.post("/api/approvals/{approval_id}/decide")
-    async def decide_approval(
-        approval_id: str,
-        req: DecideApprovalRequest,
-        admin: Principal = Depends(require_admin),
-    ):
-        decision = (req.decision or "").strip().lower()
-        if decision not in ("approved", "rejected"):
-            raise HTTPException(status_code=400, detail="decision must be 'approved' or 'rejected'")
+    async def decide_approval(approval_id: str, req: DecideApprovalRequest, principal: Principal = Depends(require_operator)):
+        raw = (req.decision or "").strip().lower()
+        if raw not in APPROVAL_DECISIONS:
+            raise HTTPException(
+                status_code=400, detail="decision must be one of approved/rejected/allow_once/allow_always/deny"
+            )
+        status, choice = APPROVAL_DECISIONS[raw]
         existing = await state.db.run(state.db.get_approval_sync, approval_id)
         if not existing:
             raise HTTPException(status_code=404, detail="Approval not found")
+        target_agent = (existing.get("target_agent") or "").strip()
+        if not principal.is_admin:
+            # Operators may decide approvals raised by nodes inside their ACL.
+            allowed = bool(target_agent) and principal.can_access_agent(target_agent)
+            if not allowed or not state.can_view_approval(principal, existing):
+                raise HTTPException(status_code=403, detail="Not allowed to decide this approval")
         if existing["status"] != "pending":
             raise HTTPException(status_code=409, detail=f"Approval already {existing['status']}")
-
-        updated = await state.db.run(
-            state.db.decide_approval_sync,
-            approval_id,
-            decision,
-            admin.name,
-            (req.note or "").strip()[:300],
-        )
+        options = (existing.get("payload") or {}).get("options") or []
+        if choice == "allow_always" and options and "allow_always" not in options:
+            choice = "allow_once"
+        note = (req.note or "").strip()[:500]
+        if choice == "allow_always":
+            note = ("[总是允许] " + note).strip()
+        updated = await state.db.run(state.db.decide_approval_sync, approval_id, status, principal.name, note)
         if not updated:
             raise HTTPException(status_code=409, detail="Approval could not be updated")
 
@@ -1237,38 +1694,33 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         worker_meta = state.approval_worker_requests.pop(approval_id, None)
         if worker_meta:
             target_worker, req_id = worker_meta
-            ws = state.get_agent_ws(target_worker)
-            if ws:
-                try:
-                    await ws.send_text(
-                        json.dumps(
-                            {
-                                "type": "approval_decision",
-                                "approval_id": approval_id,
-                                "request_id": req_id,
-                                "decision": decision,
-                                "decided_by": admin.name,
-                                "note": updated["decision_note"],
-                            },
-                            ensure_ascii=False,
-                        )
-                    )
-                except Exception as exc:
-                    log.warning(f"Failed notifying worker {target_worker} of approval {approval_id}: {exc}")
+            state.worker_request_approvals.pop((target_worker, req_id), None)
+            legacy = state.agent_protocol(target_worker) < 4
+            await state.send_to_agent(
+                target_worker,
+                {
+                    "type": "approval_decision",
+                    "approval_id": approval_id,
+                    "request_id": req_id,
+                    "decision": status if legacy else choice,
+                    "choice": choice,
+                    "decided_by": principal.name,
+                    "note": (req.note or "").strip()[:500],
+                    "updated_input": req.updated_input if isinstance(req.updated_input, dict) else None,
+                },
+            )
 
         tid = updated.get("thread_id")
         target_thread = state.threads.get(tid) if tid else None
-        await state.send_to_agents_and_humans(
-            {"type": "approval_updated", "approval": updated},
-            thread=target_thread,
-            agent_scope=(updated.get("target_agent") or None),
+        await state.send_to_humans(
+            {"type": "approval_updated", "approval": updated}, thread=target_thread, agent_scope=target_agent or None
         )
-        if target_thread:
-            label = "已批准" if decision == "approved" else "已拒绝"
+        if target_thread and (existing.get("payload") or {}).get("kind") != "tool":
+            label = "已批准" if status == "approved" else "已拒绝"
             note_suffix = f"（备注：{updated['decision_note']}）" if updated["decision_note"] else ""
             await state.broadcast_message(
                 "system",
-                f"[审批{label} #{approval_id}] {admin.name} {label} {updated['action']}{note_suffix}",
+                f"[审批{label} #{approval_id}] {principal.name} {label} {updated['action']}{note_suffix}",
                 [],
                 tid,
                 role="system",
@@ -1277,6 +1729,209 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         return {"ok": True, "approval": updated}
 
     # ── WebSocket Endpoint ────────────────────────────────────────────
+    async def on_agent_frame(ws: WebSocket, agent_name: str, msg: dict) -> None:
+        msg_type = msg.get("type")
+        info = state.agents.get(agent_name)
+
+        if msg_type == "status":
+            state_str = (msg.get("state") or "idle").strip()
+            tid = msg.get("thread_id")
+            detail = (msg.get("detail") or "")[:200]
+            if info is not None:
+                if state_str in ("working", "queued"):
+                    prev = info.get("working") or {}
+                    same = prev.get("thread_id") == tid
+                    info["working"] = {
+                        "thread_id": tid,
+                        "detail": detail,
+                        "state": state_str,
+                        "run_id": msg.get("run_id") or (prev.get("run_id") if same else ""),
+                        "started_at": prev.get("started_at") if same and prev.get("started_at") else _utcnow(),
+                        "preview": prev.get("preview", "") if same else "",
+                        "tool": prev.get("tool") if same else None,
+                    }
+                else:
+                    info["working"] = None
+            await state.send_to_humans(
+                {
+                    "type": "agent_status",
+                    "agent": agent_name,
+                    "state": state_str,
+                    "thread_id": tid,
+                    "run_id": msg.get("run_id") or "",
+                    "detail": detail,
+                    "timestamp": _utcnow(),
+                },
+                agent_scope=agent_name,
+            )
+            return
+
+        if msg_type == "run_event":
+            tid = msg.get("thread_id")
+            event = msg.get("event") if isinstance(msg.get("event"), dict) else {}
+            kind = event.get("kind")
+            if info is not None and info.get("working"):
+                w = info["working"]
+                if kind == "text":
+                    w["preview"] = (w.get("preview", "") + str(event.get("delta") or ""))[-2000:]
+                elif kind in ("tool_start", "tool_pending"):
+                    w["tool"] = {"name": event.get("name"), "id": event.get("id")}
+                elif kind == "tool_end":
+                    w["tool"] = None
+            target_thread = state.threads.get(tid) if tid else None
+            await state.send_to_humans(
+                {
+                    "type": "run_event",
+                    "agent": agent_name,
+                    "run_id": msg.get("run_id") or "",
+                    "stream_id": msg.get("stream_id") or "",
+                    "thread_id": tid,
+                    "seq": msg.get("seq") or 0,
+                    "event": event,
+                },
+                thread=target_thread,
+                agent_scope=agent_name,
+            )
+            return
+
+        if msg_type == "stream_chunk":
+            delta = str(msg.get("delta") or "")[:65536]
+            if not delta:
+                return
+            tid = msg.get("thread_id")
+            if state.agent_protocol(agent_name) >= 4:
+                return  # v4 workers stream through run_event; stream_chunk is only for old hubs
+            if info is not None and info.get("working"):
+                prev = info["working"].get("preview", "")
+                info["working"]["preview"] = (prev + delta)[-2000:]
+            target_thread = state.threads.get(tid) if tid else None
+            await state.send_to_humans(
+                {
+                    "type": "agent_stream",
+                    "agent": agent_name,
+                    "stream_id": (msg.get("stream_id") or "").strip(),
+                    "thread_id": tid,
+                    "delta": delta,
+                    "seq": int(msg.get("seq") or 0),
+                    "timestamp": _utcnow(),
+                },
+                thread=target_thread,
+                agent_scope=agent_name,
+            )
+            return
+
+        if msg_type == "approval_request":
+            tid = (msg.get("thread_id") or "").strip() or None
+            req_id = (msg.get("request_id") or "").strip()
+            known_id = state.worker_request_approvals.get((agent_name, req_id)) if req_id else None
+            if known_id:
+                # Worker re-sent a still-pending request after reconnecting: keep the existing card.
+                await ws.send_text(
+                    json.dumps({"type": "approval_registered", "approval_id": known_id, "request_id": req_id, "status": "pending"})
+                )
+                return
+            action = (msg.get("action") or "high-risk-action").strip()[:80]
+            summary = (msg.get("summary") or "").strip()[:500]
+            payload_obj = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+            if msg.get("options") and "options" not in payload_obj:
+                payload_obj["options"] = msg.get("options")
+            if msg.get("run_id"):
+                payload_obj.setdefault("run_id", msg.get("run_id"))
+            encoded = json.dumps(payload_obj, ensure_ascii=False, default=str)
+            if len(encoded) > 60000 and isinstance(payload_obj.get("input"), dict):
+                payload_obj["input"] = {"_truncated": encoded[:20000]}
+            approval_id = f"apr_{int(time.time())}_{secrets.token_hex(4)}"
+            record = await state.db.run(
+                state.db.insert_approval_sync, approval_id, tid, agent_name, agent_name, action, summary, payload_obj
+            )
+            state.approval_worker_requests[approval_id] = (agent_name, req_id)
+            state.worker_request_approvals[(agent_name, req_id)] = approval_id
+            await ws.send_text(
+                json.dumps(
+                    {"type": "approval_registered", "approval_id": approval_id, "request_id": req_id, "status": "pending"},
+                    ensure_ascii=False,
+                )
+            )
+            target_thread = state.threads.get(tid) if tid else None
+            await state.send_to_humans(
+                {"type": "approval_created", "approval": record}, thread=target_thread, agent_scope=agent_name
+            )
+            if target_thread and payload_obj.get("kind") != "tool":
+                await state.broadcast_message(
+                    "system",
+                    f"[需管理员审批 #{approval_id}] @{agent_name} 触发高危策略（{action}）：{summary}",
+                    [],
+                    tid,
+                    role="system",
+                    thread=target_thread,
+                )
+            return
+
+        if msg_type == "approval_cancel":
+            req_id = (msg.get("request_id") or "").strip()
+            approval_id = state.worker_request_approvals.pop((agent_name, req_id), None)
+            if approval_id:
+                state.approval_worker_requests.pop(approval_id, None)
+                reason = (msg.get("reason") or "cancelled")[:40]
+                updated = await state.db.run(state.db.decide_approval_sync, approval_id, "expired", "system", reason)
+                if updated:
+                    t = state.threads.get(updated.get("thread_id") or "")
+                    await state.send_to_humans(
+                        {"type": "approval_updated", "approval": updated}, thread=t, agent_scope=agent_name
+                    )
+            return
+
+        if msg_type == "memory_save":
+            content = str(msg.get("content") or "").strip()
+            if not content:
+                return
+            tid = msg.get("thread_id")
+            rec = {
+                "id": f"mem_{int(time.time())}_{secrets.token_hex(4)}",
+                "scope": normalize_memory_scope(str(msg.get("scope") or "global")),
+                "title": str(msg.get("title") or content.splitlines()[0])[:120],
+                "content": content[:50000],
+                "tags": [],
+                "created_by": agent_name,
+                "thread_id": tid,
+                "pinned": False,
+            }
+            mem = await state.db.run(state.db.insert_memory_sync, rec)
+            await state.send_to_humans({"type": "memory_updated", "memory": mem})
+            return
+
+        if msg_type == "agent_usage":
+            usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else None
+            if info is not None and usage is not None:
+                windows = usage.get("unifiedWindows") if isinstance(usage.get("unifiedWindows"), dict) else {}
+                compact = {
+                    "status": usage.get("status"),
+                    "resets_at": usage.get("resetsAt"),
+                    "windows": {
+                        k: {"utilization": (v or {}).get("utilization"), "resets_at": (v or {}).get("resetsAt")}
+                        for k, v in list(windows.items())[:6]
+                        if isinstance(v, dict)
+                    },
+                    "updated": _utcnow(),
+                }
+                info["usage"] = compact
+                await state.send_to_humans({"type": "agent_usage", "agent": agent_name, "usage": compact}, agent_scope=agent_name)
+            return
+
+        if msg_type == "message":
+            await state.handle_message(agent_name, msg, sender_role="agent")
+            return
+
+        if msg_type == "reply":
+            await state.handle_agent_reply(agent_name, msg)
+            return
+
+        if msg_type == "control_ack":
+            log.info(
+                f"Control ack from {agent_name}: action={msg.get('action')} ok={msg.get('ok')} detail={msg.get('detail', '')}"
+            )
+            return
+
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket):
         await ws.accept()
@@ -1326,18 +1981,14 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
                 )
             else:
                 if not principal.is_worker or not principal.can_access_agent(name):
-                    await ws.send_text(
-                        json.dumps({"type": "error", "error": f"Token not authorized for node '{name}'"})
-                    )
+                    await ws.send_text(json.dumps({"type": "error", "error": f"Token not authorized for node '{name}'"}))
                     await ws.close()
                     return
                 agent_name = name
                 for old_ws, old_name in list(state.connected_agents.items()):
                     if old_name == name and old_ws != ws:
                         try:
-                            await old_ws.send_text(
-                                json.dumps({"type": "replaced", "message": f"{name} reconnected elsewhere"})
-                            )
+                            await old_ws.send_text(json.dumps({"type": "replaced", "message": f"{name} reconnected elsewhere"}))
                             await old_ws.close()
                         except Exception:
                             pass
@@ -1347,12 +1998,7 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
                 state.ensure_agent(name, role="agent", meta=meta)
                 state.connected_agents[ws] = name
                 state.ws_token_ids[ws] = principal.token_id
-                await ws.send_text(
-                    json.dumps(
-                        {"type": "registered", "agent": name, "role": "agent", "ok": True},
-                        ensure_ascii=False,
-                    )
-                )
+                await ws.send_text(json.dumps({"type": "registered", "agent": name, "role": "agent", "ok": True}))
                 await state.broadcast_agents_update()
 
             while True:
@@ -1367,127 +2013,17 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
                     await ws.send_text(json.dumps({"type": "heartbeat_ack", "ok": True}))
                     continue
 
-                if msg_type == "status" and role != "human" and agent_name:
-                    state_str = (msg.get("state") or "idle").strip()
-                    tid = msg.get("thread_id")
-                    detail = (msg.get("detail") or "")[:120]
-                    if agent_name in state.agents:
-                        if state_str == "working":
-                            state.agents[agent_name]["working"] = {
-                                "thread_id": tid,
-                                "detail": detail,
-                                "started_at": datetime.now(timezone.utc).isoformat(),
-                            }
-                        else:
-                            state.agents[agent_name]["working"] = None
-                    await state.send_to_agents_and_humans(
-                        {
-                            "type": "agent_status",
-                            "agent": agent_name,
-                            "state": state_str,
-                            "thread_id": tid,
-                            "detail": detail,
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
-                        },
-                        agent_scope=agent_name,
-                    )
-                    continue
-
-                if msg_type == "stream_chunk" and role != "human" and agent_name:
-                    delta = str(msg.get("delta") or "")[:4000]
-                    if not delta:
-                        continue
-                    tid = msg.get("thread_id")
-                    stream_id = (msg.get("stream_id") or "").strip()
-                    seq = int(msg.get("seq") or 0)
-                    if agent_name in state.agents and state.agents[agent_name].get("working"):
-                        prev = state.agents[agent_name]["working"].get("preview", "")
-                        state.agents[agent_name]["working"]["preview"] = (prev + delta)[-2000:]
-                    target_thread = state.threads.get(tid) if tid else None
-                    await state.send_to_agents_and_humans(
-                        {
-                            "type": "agent_stream",
-                            "agent": agent_name,
-                            "stream_id": stream_id,
-                            "thread_id": tid,
-                            "delta": delta,
-                            "seq": seq,
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
-                        },
-                        thread=target_thread,
-                        agent_scope=agent_name,
-                    )
-                    continue
-
-                if msg_type == "approval_request" and role != "human" and agent_name:
-                    tid = (msg.get("thread_id") or "").strip() or None
-                    req_id = (msg.get("request_id") or "").strip()
-                    action = (msg.get("action") or "high-risk-action").strip()[:80]
-                    summary = (msg.get("summary") or "").strip()[:500]
-                    payload_obj = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
-                    approval_id = f"apr_{int(time.time())}_{secrets.token_hex(4)}"
-                    record = await state.db.run(
-                        state.db.insert_approval_sync,
-                        approval_id,
-                        tid,
-                        agent_name,
-                        agent_name,
-                        action,
-                        summary,
-                        payload_obj,
-                    )
-                    state.approval_worker_requests[approval_id] = (agent_name, req_id)
-                    await ws.send_text(
-                        json.dumps(
-                            {
-                                "type": "approval_registered",
-                                "approval_id": approval_id,
-                                "request_id": req_id,
-                                "status": "pending",
-                            },
-                            ensure_ascii=False,
-                        )
-                    )
-                    target_thread = state.threads.get(tid) if tid else None
-                    await state.send_to_agents_and_humans(
-                        {"type": "approval_created", "approval": record},
-                        thread=target_thread,
-                        agent_scope=agent_name,
-                    )
-                    if target_thread:
-                        await state.broadcast_message(
-                            "system",
-                            f"[需管理员审批 #{approval_id}] @{agent_name} 触发高危策略（{action}）：{summary}",
-                            [],
-                            tid,
-                            role="system",
-                            thread=target_thread,
-                        )
-                    continue
-
-                if msg_type == "message":
-                    if role == "human":
+                if role == "human":
+                    if msg_type == "message":
                         sender_name = (msg.get("sender") or agent_name or "user").strip()
-                        await state.handle_message(
-                            sender_name,
-                            msg,
-                            sender_role="human",
-                            principal=principal,
-                        )
-                    else:
-                        await state.handle_message(agent_name, msg, sender_role="agent")
+                        try:
+                            await state.handle_message(sender_name, msg, sender_role="human", principal=principal)
+                        except HTTPException as exc:
+                            await ws.send_text(json.dumps({"type": "error", "error": str(exc.detail)}))
                     continue
 
-                if msg_type == "reply" and role != "human" and agent_name:
-                    await state.handle_agent_reply(agent_name, msg)
-                    continue
-
-                if msg_type == "control_ack":
-                    log.info(
-                        f"Control ack from {agent_name}: action={msg.get('action')} "
-                        f"ok={msg.get('ok')} detail={msg.get('detail', '')}"
-                    )
-                    continue
+                if agent_name:
+                    await on_agent_frame(ws, agent_name, msg)
 
         except (WebSocketDisconnect, asyncio.TimeoutError):
             pass
@@ -1501,14 +2037,14 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
             if was_agent and agent_name and agent_name in state.agents:
                 if state.get_agent_ws(agent_name) is None:
                     state.agents[agent_name]["working"] = None
-                    await state.send_to_agents_and_humans(
+                    await state.send_to_humans(
                         {
                             "type": "agent_status",
                             "agent": agent_name,
                             "state": "idle",
                             "thread_id": None,
                             "detail": "",
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                            "timestamp": _utcnow(),
                         },
                         agent_scope=agent_name,
                     )

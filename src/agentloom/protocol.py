@@ -56,6 +56,49 @@ def extract_artifact_upload_directives(content: str) -> list[tuple[str, Optional
     return directives
 
 
+MEMORY_BLOCK_PATTERN = re.compile(
+    r"^[ \t]*\[\[MEMORY:\s*([^\]|\n]+?)\s*(?:\|\s*([^\]\n]*?))?\s*\]\][ \t]*\n(.*?)\n?[ \t]*\[\[/MEMORY\]\][ \t]*$",
+    re.MULTILINE | re.DOTALL,
+)
+VALID_MEMORY_SCOPE = re.compile(r"^(global|project:[\w.\-]{1,64}|agent:[\w.\-]{1,64}|thread:[\w.\-]{1,80})$")
+
+
+def normalize_memory_scope(scope: str) -> str:
+    s = (scope or "").strip().lower().replace(" ", "")
+    return s if VALID_MEMORY_SCOPE.match(s) else "global"
+
+
+def _split_code(text: str) -> list[str]:
+    return re.split(r"(```[\s\S]*?```)", text or "")
+
+
+def extract_memory_directives(content: str) -> list[dict]:
+    """Extract [[MEMORY: scope | title]] … [[/MEMORY]] blocks that are outside code fences."""
+    items: list[dict] = []
+    parts = _split_code(content)
+    for idx in range(0, len(parts), 2):
+        for m in MEMORY_BLOCK_PATTERN.finditer(parts[idx]):
+            body = (m.group(3) or "").strip()
+            if not body:
+                continue
+            title = (m.group(2) or "").strip() or body.splitlines()[0][:60]
+            items.append({"scope": normalize_memory_scope(m.group(1)), "title": title[:120], "content": body[:20000]})
+    return items
+
+
+def strip_memory_directives(content: str) -> str:
+    """Replace memory blocks (outside code fences) with a short receipt line."""
+    parts = _split_code(content)
+
+    def _receipt(m: re.Match) -> str:
+        title = (m.group(2) or "").strip() or (m.group(3) or "").strip().splitlines()[0][:60]
+        return f"🧠 已记住（{normalize_memory_scope(m.group(1))}）：{title}"
+
+    for idx in range(0, len(parts), 2):
+        parts[idx] = MEMORY_BLOCK_PATTERN.sub(_receipt, parts[idx])
+    return "".join(parts)
+
+
 def sanitize_artifact_filename(filename: str) -> str:
     """Keep basename only and replace unsafe characters for artifact filenames."""
     base = os.path.basename((filename or "").replace("\\", "/")).strip()

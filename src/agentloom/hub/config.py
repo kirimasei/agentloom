@@ -1,4 +1,8 @@
-"""Environment-driven configuration for AgentLoom Hub."""
+"""Environment-driven configuration for AgentLoom Hub.
+
+Limits default to "practically unlimited"; set them via environment variables when
+you want guard rails (0 always means "no limit").
+"""
 
 from __future__ import annotations
 
@@ -6,7 +10,16 @@ import os
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+
+
+def _int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
 
 
 @dataclass
@@ -15,11 +28,27 @@ class HubConfig:
     port: int = 3000
     data_dir: str = "./data"
     admin_token: str = ""
-    max_rounds: int = 30
-    max_replies_per_hour: int = 60
+    #: total messages per thread before auto-close (0 = unlimited)
+    max_rounds: int = 0
+    #: replies per agent per hour (0 = unlimited); over the limit replies are kept but not forwarded
+    max_replies_per_hour: int = 0
+    #: consecutive agent→agent hand-offs without a human message (0 = unlimited)
+    max_agent_hops: int = 40
     agent_alive_timeout: int = 90
-    recent_context_limit: int = 15
-    max_artifact_mb: int = 20
+    #: recent messages sent to an agent with each task
+    recent_context_limit: int = 40
+    #: max artifact size in MB
+    max_artifact_mb: int = 4096
+    #: chunk size advertised to uploaders (MB); keep below proxy body limits (Cloudflare: 100)
+    upload_chunk_mb: int = 8
+    #: largest single message stored inline (characters)
+    max_message_chars: int = 2_000_000
+    #: messages per thread kept in memory (older ones are read from SQLite on demand)
+    memory_tail: int = 300
+    #: shared memories injected into each task
+    inject_memories: int = 40
+    #: upper bound for /api/send wait_for_reply (seconds)
+    send_wait_max: int = 3600
 
     @property
     def db_path(self) -> str:
@@ -33,13 +62,13 @@ class HubConfig:
     def artifacts_dir(self) -> str:
         return str(Path(self.data_dir) / "artifacts")
 
+    @property
+    def uploads_dir(self) -> str:
+        return str(Path(self.data_dir) / "uploads")
+
     @classmethod
     def from_env(cls) -> "HubConfig":
-        admin_token = (
-            os.environ.get("AGENTLOOM_ADMIN_TOKEN")
-            or os.environ.get("AGENT_CHAT_SECRET")
-            or ""
-        ).strip()
+        admin_token = (os.environ.get("AGENTLOOM_ADMIN_TOKEN") or os.environ.get("AGENT_CHAT_SECRET") or "").strip()
         if not admin_token:
             token_file = os.environ.get("AGENTLOOM_ADMIN_TOKEN_FILE", "").strip()
             if token_file and os.path.isfile(token_file):
@@ -48,16 +77,23 @@ class HubConfig:
                         admin_token = f.read().strip()
                 except OSError:
                     pass
+        d = cls()
         return cls(
             host=os.environ.get("AGENTLOOM_HOST", "0.0.0.0").strip() or "0.0.0.0",
-            port=int(os.environ.get("AGENTLOOM_PORT", "3000")),
+            port=_int_env("AGENTLOOM_PORT", 3000),
             data_dir=os.environ.get("AGENTLOOM_DATA_DIR", "./data").strip() or "./data",
             admin_token=admin_token,
-            max_rounds=int(os.environ.get("AGENTLOOM_MAX_ROUNDS", "30")),
-            max_replies_per_hour=int(os.environ.get("AGENTLOOM_MAX_REPLIES_PER_HOUR", "60")),
-            agent_alive_timeout=int(os.environ.get("AGENTLOOM_AGENT_TIMEOUT", "90")),
-            recent_context_limit=int(os.environ.get("AGENTLOOM_CONTEXT_LIMIT", "15")),
-            max_artifact_mb=int(os.environ.get("AGENTLOOM_MAX_ARTIFACT_MB", "20")),
+            max_rounds=_int_env("AGENTLOOM_MAX_ROUNDS", d.max_rounds),
+            max_replies_per_hour=_int_env("AGENTLOOM_MAX_REPLIES_PER_HOUR", d.max_replies_per_hour),
+            max_agent_hops=_int_env("AGENTLOOM_MAX_AGENT_HOPS", d.max_agent_hops),
+            agent_alive_timeout=_int_env("AGENTLOOM_AGENT_TIMEOUT", d.agent_alive_timeout),
+            recent_context_limit=_int_env("AGENTLOOM_CONTEXT_LIMIT", d.recent_context_limit),
+            max_artifact_mb=_int_env("AGENTLOOM_MAX_ARTIFACT_MB", d.max_artifact_mb),
+            upload_chunk_mb=_int_env("AGENTLOOM_UPLOAD_CHUNK_MB", d.upload_chunk_mb),
+            max_message_chars=_int_env("AGENTLOOM_MAX_MESSAGE_CHARS", d.max_message_chars),
+            memory_tail=_int_env("AGENTLOOM_MEMORY_TAIL", d.memory_tail),
+            inject_memories=_int_env("AGENTLOOM_INJECT_MEMORIES", d.inject_memories),
+            send_wait_max=_int_env("AGENTLOOM_SEND_WAIT_MAX", d.send_wait_max),
         )
 
     def resolve_admin_token(self) -> tuple[str, bool]:

@@ -1,0 +1,590 @@
+"""Claude Code adapter: one long-lived CLI session per thread, driven over stream-json.
+
+Features (close to using Claude Code itself):
+* per-thread session that survives across messages and worker restarts (``--resume``)
+* per-thread model / effort / permission mode / working directory
+* live streaming of text, thinking and tool calls
+* tool permission prompts relayed to the hub as approval cards
+  (allow once / always allow / deny) and a hard tool policy enforced via a
+  PreToolUse hook in every mode
+* interrupt, idle-process reaping, LRU cap on live processes
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import json
+import logging
+import os
+import time
+import uuid
+from typing import Optional
+
+from agentloom.worker.adapters import BaseAdapter, RunContext, RunResult, UnsolicitedHandler
+from agentloom.worker.claude.policy import ToolPolicy
+from agentloom.worker.claude.session import (
+    ClaudeSession,
+    ClaudeSessionError,
+    ResumeFailedError,
+    SessionSpec,
+    TurnResult,
+)
+
+log = logging.getLogger("agentloom.worker.claude")
+
+MODELS = [
+    {"id": "", "label": "默认"},
+    {"id": "fable", "label": "Fable"},
+    {"id": "opus", "label": "Opus"},
+    {"id": "sonnet", "label": "Sonnet"},
+    {"id": "haiku", "label": "Haiku"},
+]
+EFFORTS = ["low", "medium", "high", "xhigh", "max"]
+PERMISSION_MODES = [
+    {"id": "manual", "label": "每次询问"},
+    {"id": "acceptEdits", "label": "自动批准编辑"},
+    {"id": "yolo", "label": "全部放行"},
+    {"id": "plan", "label": "只做计划"},
+    {"id": "auto", "label": "自动模式"},
+    {"id": "dontAsk", "label": "不询问（未授权即拒绝）"},
+]
+_MODE_IDS = {m["id"] for m in PERMISSION_MODES}
+HISTORY_CHAR_BUDGET = 30000
+MEMORY_CHAR_BUDGET = 8000
+
+
+def _short_input(tool: str, data: dict) -> str:
+    if not isinstance(data, dict):
+        return str(data)[:200]
+    for key in ("command", "file_path", "notebook_path", "path", "pattern", "url", "query", "description"):
+        if data.get(key):
+            return str(data[key])[:300]
+    return json.dumps(data, ensure_ascii=False)[:300]
+
+
+def rules_from_suggestions(suggestions: list) -> tuple[list[str], list[str]]:
+    """Convert CLI permission suggestions to ``--allowedTools`` rules and extra directories."""
+    rules: list[str] = []
+    dirs: list[str] = []
+    for s in suggestions or []:
+        if not isinstance(s, dict):
+            continue
+        if s.get("type") in ("addRules", "replaceRules") and s.get("behavior", "allow") == "allow":
+            for r in s.get("rules") or []:
+                name = (r or {}).get("toolName") or ""
+                content = (r or {}).get("ruleContent")
+                if name:
+                    rules.append(f"{name}({content})" if content else name)
+        elif s.get("type") == "addDirectories":
+            dirs.extend(str(d) for d in (s.get("directories") or []) if d)
+    return rules, dirs
+
+
+class ClaudeCodeAdapter(BaseAdapter):
+    adapter_name = "claude-code"
+    keeps_session = True
+
+    def __init__(
+        self,
+        claude_bin: str = "claude",
+        workdir: str = "~",
+        model: str = "",
+        effort: str = "",
+        permission_mode: str = "manual",
+        state_dir: str = "",
+        policy_file: str = "",
+        idle_timeout: int = 0,
+        max_duration: int = 0,
+        max_live_sessions: int = 2,
+        session_idle_close: int = 1800,
+        add_dirs: Optional[list[str]] = None,
+        extra_args: Optional[list[str]] = None,
+        system_prompt: str = "",
+    ):
+        self.claude_bin = claude_bin
+        self.workdir = workdir or "~"
+        self.default_model = model or ""
+        self.default_effort = effort or ""
+        self.default_mode = permission_mode if permission_mode in _MODE_IDS else "manual"
+        self.idle_timeout = max(0, int(idle_timeout or 0))
+        self.max_duration = max(0, int(max_duration or 0))
+        self.max_live_sessions = max(1, int(max_live_sessions or 1))
+        self.session_idle_close = max(60, int(session_idle_close or 1800))
+        self.add_dirs = [os.path.expanduser(d) for d in (add_dirs or []) if d]
+        self.extra_args = list(extra_args or [])
+        self.extra_system_prompt = system_prompt or ""
+        self.policy = ToolPolicy.load(policy_file) if policy_file else ToolPolicy()
+        self.node_name = ""
+        self.state_dir = os.path.expanduser(state_dir or "~/.agentloom-worker/claude")
+        self.state_path = os.path.join(self.state_dir, "threads.json")
+        self.state: dict[str, dict] = self._load_state()
+
+        self.sessions: dict[str, ClaudeSession] = {}
+        self.locks: dict[str, asyncio.Lock] = {}
+        self.active: dict[str, RunContext] = {}
+        self.modes: dict[str, str] = {}
+        self.must_ask: dict[str, str] = {}
+        self.approver = None  # async (thread_id, payload) -> decision dict, set by the runner
+        self.usage_handler = None  # async (event) -> None, set by the runner
+        self._unsolicited: Optional[UnsolicitedHandler] = None
+        self._reaper: Optional[asyncio.Task] = None
+
+    # ── state ─────────────────────────────────────────────────────────
+    def _load_state(self) -> dict:
+        try:
+            with open(self.state_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_state(self) -> None:
+        try:
+            os.makedirs(self.state_dir, exist_ok=True)
+            tmp = self.state_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.state, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, self.state_path)
+        except OSError as exc:
+            log.warning(f"cannot persist claude thread state: {exc}")
+
+    # ── adapter interface ─────────────────────────────────────────────
+    def capabilities(self) -> dict:
+        return {
+            "models": MODELS,
+            "efforts": EFFORTS,
+            "permission_modes": PERMISSION_MODES,
+            "features": ["stream_events", "approvals", "interrupt", "sessions", "settings", "cwd"],
+            "defaults": {
+                "model": self.default_model,
+                "effort": self.default_effort,
+                "permission_mode": self.default_mode,
+                "cwd": self.workdir,
+            },
+        }
+
+    def build_meta(self) -> dict:
+        return {"backend": "claude-code", "model": self.default_model or "default"}
+
+    def set_unsolicited_handler(self, handler: Optional[UnsolicitedHandler]) -> None:
+        self._unsolicited = handler
+
+    def _effective(self, thread_id: str, settings: Optional[dict]) -> dict:
+        s = settings or {}
+        st = self.state.get(thread_id) or {}
+        mode = s.get("permission_mode") or self.default_mode
+        if mode not in _MODE_IDS:
+            mode = self.default_mode
+        cwd = s.get("cwd") or st.get("cwd") or self.workdir
+        return {
+            "model": (s.get("model") or self.default_model or "").strip(),
+            "effort": (s.get("effort") or self.default_effort or "").strip(),
+            "mode": mode,
+            "cwd": os.path.abspath(os.path.expanduser(cwd)),
+        }
+
+    @staticmethod
+    def _claude_mode(mode: str) -> str:
+        return "manual" if mode == "yolo" else mode
+
+    def _system_prompt(self) -> str:
+        name = self.node_name or "claude"
+        lines = [
+            f"You are running inside AgentLoom as worker node '{name}', collaborating with humans and other AI agents in shared threads.",
+            "Each user turn shows who sent the message ([来自 X 的消息]) and may include new thread messages, shared memories and attached files.",
+            "Your final answer of each turn is posted to the thread verbatim; your tool calls are shown live to the humans as cards.",
+            "Files: attachments sent to you are already downloaded and their local paths are listed. To send files back, write them to disk and put `[[ARTIFACT_UPLOAD: /absolute/path]]` (optionally `| name.ext`) on its own line in your final answer; directories are zipped automatically. Never upload credentials.",
+            f"Hand-off: to ask another agent for help, @mention it in your final answer (never mention yourself, @{name}).",
+            "Long-term shared memory: to remember a durable fact for future sessions and other agents, add a block to your final answer:",
+            "[[MEMORY: scope | short title]]",
+            "the fact, decision or preference",
+            "[[/MEMORY]]",
+            f"scope is global, project:<name> or agent:{name}. Only save things that will matter later.",
+            "Some paths (credential files, the residential egress wrapper) are blocked by AgentLoom policy; do not try to work around a block — explain it instead.",
+        ]
+        if self.extra_system_prompt:
+            lines.append(self.extra_system_prompt)
+        return "\n".join(lines)
+
+    # ── session management ────────────────────────────────────────────
+    def _ensure_reaper(self) -> None:
+        if self._reaper is None or self._reaper.done():
+            self._reaper = asyncio.create_task(self._reap_loop())
+
+    async def _reap_loop(self) -> None:
+        while True:
+            await asyncio.sleep(60)
+            now = time.monotonic()
+            for tid, sess in list(self.sessions.items()):
+                if not sess.alive:
+                    self.sessions.pop(tid, None)
+                    continue
+                if sess.busy or sess.background_tasks or self.locks.get(tid, asyncio.Lock()).locked():
+                    continue
+                if now - sess.last_used > self.session_idle_close:
+                    log.info(f"closing idle claude session for {tid}")
+                    self.sessions.pop(tid, None)
+                    with contextlib.suppress(Exception):
+                        await sess.close()
+
+    async def _make_room(self, keep: str) -> None:
+        live = [(tid, s) for tid, s in self.sessions.items() if s.alive and tid != keep]
+        while len(live) >= self.max_live_sessions:
+            idle = [(tid, s) for tid, s in live if not s.busy and not s.background_tasks]
+            if not idle:
+                log.warning("all live claude sessions are busy; exceeding max_live_sessions")
+                return
+            tid, sess = min(idle, key=lambda x: x[1].last_used)
+            log.info(f"closing LRU claude session {tid} to stay within {self.max_live_sessions} live sessions")
+            self.sessions.pop(tid, None)
+            with contextlib.suppress(Exception):
+                await sess.close()
+            live = [(t, s) for t, s in self.sessions.items() if s.alive and t != keep]
+
+    def _new_session(self, thread_id: str, spec: SessionSpec) -> ClaudeSession:
+        async def perm(req: dict) -> dict:
+            return await self._on_permission(thread_id, req)
+
+        async def hook(req: dict) -> dict:
+            return await self._on_hook(thread_id, req)
+
+        async def session_sink(ev: dict) -> None:
+            await self._on_session_event(thread_id, ev)
+
+        async def unsolicited(result: TurnResult) -> None:
+            await self._on_unsolicited(thread_id, result)
+
+        return ClaudeSession(
+            spec,
+            permission_handler=perm,
+            hook_handler=hook,
+            session_sink=session_sink,
+            unsolicited_handler=unsolicited,
+            name=f"{self.node_name or 'claude'}:{thread_id[-6:]}",
+        )
+
+    async def _ensure_session(self, thread_id: str, eff: dict, ctx: Optional[RunContext]) -> tuple[ClaudeSession, bool]:
+        self._ensure_reaper()
+        st = self.state.setdefault(thread_id, {})
+        sess = self.sessions.get(thread_id)
+        claude_mode = self._claude_mode(eff["mode"])
+        if sess and sess.alive:
+            needs_restart = (sess.spec.effort or "") != eff["effort"] or os.path.realpath(
+                os.path.expanduser(sess.spec.cwd)
+            ) != os.path.realpath(eff["cwd"])
+            if not needs_restart:
+                try:
+                    if (sess.spec.model or "") != eff["model"] and eff["model"]:
+                        await sess.set_model(eff["model"])
+                    if sess.spec.permission_mode != claude_mode:
+                        await sess.set_permission_mode(claude_mode)
+                    return sess, False
+                except Exception as exc:
+                    log.warning(f"live settings switch failed ({exc}); restarting session")
+            self.sessions.pop(thread_id, None)
+            with contextlib.suppress(Exception):
+                await sess.close()
+
+        await self._make_room(thread_id)
+        same_cwd = os.path.realpath(os.path.expanduser(st.get("cwd") or "")) == os.path.realpath(eff["cwd"])
+        resume_id = st.get("session_id") if (st.get("session_id") and same_cwd) else ""
+        spec = SessionSpec(
+            claude_bin=self.claude_bin,
+            cwd=eff["cwd"],
+            model=eff["model"],
+            effort=eff["effort"],
+            permission_mode=claude_mode,
+            resume_session_id=resume_id,
+            new_session_id="" if resume_id else str(uuid.uuid4()),
+            add_dirs=list(dict.fromkeys(self.add_dirs + list(st.get("add_dirs") or []))),
+            allowed_tools=list(dict.fromkeys(st.get("rules") or [])),
+            append_system_prompt=self._system_prompt(),
+            extra_args=self.extra_args,
+        )
+        sess = self._new_session(thread_id, spec)
+        fresh = not resume_id
+        try:
+            await sess.start()
+        except ResumeFailedError:
+            log.warning(f"cannot resume session {resume_id} for {thread_id}; starting a new one")
+            if ctx:
+                await ctx.emit({"kind": "notice", "subtype": "session", "text": "原会话无法恢复，已开启新会话"})
+            spec.resume_session_id = ""
+            spec.new_session_id = str(uuid.uuid4())
+            sess = self._new_session(thread_id, spec)
+            fresh = True
+            await sess.start()
+        st.update({"session_id": sess.session_id or spec.new_session_id or resume_id, "cwd": eff["cwd"], "updated": time.time()})
+        if fresh:
+            st.pop("memory_digest", None)
+        self._save_state()
+        self.sessions[thread_id] = sess
+        return sess, fresh
+
+    # ── callbacks from the CLI ────────────────────────────────────────
+    async def _on_hook(self, thread_id: str, req: dict) -> dict:
+        inp = req.get("input") or {}
+        if inp.get("hook_event_name", "PreToolUse") != "PreToolUse":
+            return {}
+        tool = inp.get("tool_name") or ""
+        tool_input = inp.get("tool_input") or {}
+        cwd = inp.get("cwd") or (self.state.get(thread_id) or {}).get("cwd") or ""
+        decision = self.policy.evaluate(tool, tool_input, cwd)
+        if decision.action == "allow":
+            return {}
+        tuid = inp.get("tool_use_id") or req.get("tool_use_id") or ""
+        ctx = self.active.get(thread_id)
+        if decision.action == "deny":
+            if ctx:
+                await ctx.emit({"kind": "notice", "subtype": "policy", "text": f"已拦截 {tool}：{decision.reason}"})
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": decision.reason,
+                }
+            }
+        if tuid:
+            self.must_ask[tuid] = decision.reason
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "ask",
+                "permissionDecisionReason": decision.reason,
+            }
+        }
+
+    async def _on_permission(self, thread_id: str, req: dict) -> dict:
+        tool = req.get("tool_name") or ""
+        tool_input = req.get("input") or {}
+        tuid = req.get("tool_use_id") or ""
+        forced_reason = self.must_ask.pop(tuid, None) if tuid else None
+        mode = self.modes.get(thread_id) or self.default_mode
+        if not forced_reason and mode == "yolo":
+            return {"behavior": "allow", "updatedInput": tool_input}
+        suggestions = req.get("permission_suggestions") or []
+        options = ["allow_once", "deny"] if forced_reason else ["allow_once", "allow_always", "deny"]
+        payload = {
+            "kind": "tool",
+            "tool_name": tool,
+            "tool_use_id": tuid,
+            "input": tool_input,
+            "summary": f"{req.get('display_name') or tool}: {_short_input(tool, tool_input)}",
+            "description": req.get("description") or "",
+            "blocked_path": req.get("blocked_path") or "",
+            "suggestions": suggestions,
+            "reason": forced_reason or "",
+            "options": options,
+            "run_id": (self.active.get(thread_id).run_id if self.active.get(thread_id) else ""),
+        }
+        if self.approver is None:
+            return {"behavior": "deny", "message": "没有可用的审批通道"}
+        decision = await self.approver(thread_id, payload)
+        choice = (decision or {}).get("decision") or "deny"
+        note = ((decision or {}).get("note") or "").strip()
+        updated = (decision or {}).get("updated_input")
+        if not isinstance(updated, dict):
+            updated = tool_input
+        if choice in ("allow_once", "approved", "allow"):
+            return {"behavior": "allow", "updatedInput": updated}
+        if choice == "allow_always" and not forced_reason:
+            rules, dirs = rules_from_suggestions(suggestions)
+            if not rules and not dirs:
+                rules = [tool]
+            st = self.state.setdefault(thread_id, {})
+            st["rules"] = list(dict.fromkeys((st.get("rules") or []) + rules))
+            st["add_dirs"] = list(dict.fromkeys((st.get("add_dirs") or []) + dirs))
+            self._save_state()
+            perms = [{**s, "destination": "session"} for s in suggestions if isinstance(s, dict)]
+            resp: dict = {"behavior": "allow", "updatedInput": updated}
+            if perms:
+                resp["updatedPermissions"] = perms
+            return resp
+        if choice == "allow_always":
+            return {"behavior": "allow", "updatedInput": updated}
+        return {"behavior": "deny", "message": note or "用户拒绝了这次操作"}
+
+    async def _on_session_event(self, thread_id: str, ev: dict) -> None:
+        if ev.get("kind") == "usage" and self.usage_handler:
+            with contextlib.suppress(Exception):
+                await self.usage_handler(ev)
+            return
+        ctx = self.active.get(thread_id)
+        if ctx:
+            await ctx.emit(ev)
+
+    async def _on_unsolicited(self, thread_id: str, result: TurnResult) -> None:
+        if not self._unsolicited:
+            return
+        st = self.state.setdefault(thread_id, {})
+        if result.session_id:
+            st["session_id"] = result.session_id
+            self._save_state()
+        await self._unsolicited(
+            thread_id,
+            RunResult(
+                text=result.text,
+                ok=result.ok,
+                interrupted=result.interrupted,
+                error=result.error,
+                meta={**result.meta, "timeline": result.timeline, "unsolicited": True},
+            ),
+        )
+
+    # ── turn content ──────────────────────────────────────────────────
+    def _turn_content(self, ctx: RunContext, fresh: bool) -> str:
+        st = self.state.setdefault(ctx.thread_id, {})
+        recent = list((ctx.raw_msg or {}).get("recent_messages") or [])
+        if recent and (recent[-1].get("content") == ctx.content):
+            recent = recent[:-1]
+        me = self.node_name
+        if not fresh and me:
+            last_mine = max((i for i, m in enumerate(recent) if m.get("sender") == me), default=-1)
+            recent = recent[last_mine + 1 :]
+        parts: list[str] = []
+        if recent:
+            title = "[此前的线程对话（供参考）]" if fresh else "[自你上次回复后线程里的新消息]"
+            lines: list[str] = []
+            budget = HISTORY_CHAR_BUDGET
+            for m in reversed(recent):
+                if m.get("role") == "system" and fresh is False:
+                    continue
+                line = f"[{m.get('sender')}]: {str(m.get('content') or '')[:4000]}"
+                if budget - len(line) < 0:
+                    break
+                budget -= len(line)
+                lines.append(line)
+            if lines:
+                parts.append(title + "\n" + "\n\n".join(reversed(lines)))
+        if ctx.memories:
+            digest = hashlib.sha256(json.dumps(ctx.memories, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
+            if fresh or st.get("memory_digest") != digest:
+                mem_lines = []
+                budget = MEMORY_CHAR_BUDGET
+                for mem in ctx.memories:
+                    line = f"- ({mem.get('scope')}) {mem.get('title')}: {str(mem.get('content') or '')[:1500]}"
+                    if budget - len(line) < 0:
+                        break
+                    budget -= len(line)
+                    mem_lines.append(line)
+                if mem_lines:
+                    parts.append("[共享长期记忆]\n" + "\n".join(mem_lines))
+                st["memory_digest"] = digest
+        if ctx.attachments:
+            parts.append(
+                "[已下载的附件]\n"
+                + "\n".join(
+                    f"- {a.get('filename')} ({a.get('size', a.get('size_bytes', 0))} B, id {a.get('id')}) -> {a.get('local_path')}"
+                    for a in ctx.attachments
+                )
+            )
+        parts.append(f"[来自 {ctx.sender} 的消息]\n{ctx.content}")
+        return "\n\n".join(parts)
+
+    # ── run / control ─────────────────────────────────────────────────
+    async def run(self, ctx: RunContext) -> RunResult:
+        tid = ctx.thread_id
+        lock = self.locks.setdefault(tid, asyncio.Lock())
+        async with lock:
+            eff = self._effective(tid, ctx.settings)
+            self.modes[tid] = eff["mode"]
+            self.active[tid] = ctx
+            try:
+                for attempt in range(2):
+                    try:
+                        sess, fresh = await self._ensure_session(tid, eff, ctx)
+                    except ClaudeSessionError as exc:
+                        return RunResult(text="", ok=False, error=str(exc), meta={"cwd": eff["cwd"]})
+                    content = self._turn_content(ctx, fresh)
+                    try:
+                        res = await sess.send(
+                            content,
+                            sink=ctx.emit,
+                            idle_timeout=self.idle_timeout,
+                            max_duration=self.max_duration,
+                        )
+                    except ClaudeSessionError as exc:
+                        self.sessions.pop(tid, None)
+                        if attempt == 0:
+                            log.warning(f"session for {tid} unusable ({exc}); restarting")
+                            continue
+                        return RunResult(text="", ok=False, error=str(exc))
+                    break
+                st = self.state.setdefault(tid, {})
+                if res.session_id:
+                    st["session_id"] = res.session_id
+                    self._save_state()
+                meta = dict(res.meta)
+                meta.update(
+                    {
+                        "timeline": res.timeline,
+                        "effort": eff["effort"],
+                        "permission_mode": eff["mode"],
+                        "cwd": eff["cwd"],
+                    }
+                )
+                if not sess.alive:
+                    self.sessions.pop(tid, None)
+                return RunResult(text=res.text, ok=res.ok, interrupted=res.interrupted, error=res.error, meta=meta)
+            finally:
+                self.active.pop(tid, None)
+
+    async def cancel(self, thread_id: str) -> bool:
+        sess = self.sessions.get(thread_id)
+        if sess and sess.alive and sess.busy:
+            await sess.interrupt()
+            return True
+        return False
+
+    async def apply_settings(self, thread_id: str, settings: dict) -> None:
+        eff = self._effective(thread_id, settings)
+        self.modes[thread_id] = eff["mode"]
+        sess = self.sessions.get(thread_id)
+        if not sess or not sess.alive:
+            return
+        try:
+            if eff["model"] and (sess.spec.model or "") != eff["model"]:
+                await sess.set_model(eff["model"])
+            if sess.spec.permission_mode != self._claude_mode(eff["mode"]):
+                await sess.set_permission_mode(self._claude_mode(eff["mode"]))
+        except Exception as exc:
+            log.warning(f"live settings update failed: {exc}")
+        needs_restart = (sess.spec.effort or "") != eff["effort"] or os.path.realpath(
+            os.path.expanduser(sess.spec.cwd)
+        ) != os.path.realpath(eff["cwd"])
+        if needs_restart and not sess.busy:
+            self.sessions.pop(thread_id, None)
+            with contextlib.suppress(Exception):
+                await sess.close()
+
+    async def reset_session(self, thread_id: str) -> None:
+        sess = self.sessions.pop(thread_id, None)
+        if sess:
+            with contextlib.suppress(Exception):
+                if sess.busy:
+                    await sess.interrupt()
+                await sess.close()
+        st = self.state.setdefault(thread_id, {})
+        st.pop("session_id", None)
+        st.pop("memory_digest", None)
+        self._save_state()
+
+    async def close(self) -> None:
+        if self._reaper:
+            self._reaper.cancel()
+        for tid, sess in list(self.sessions.items()):
+            with contextlib.suppress(Exception):
+                await sess.close()
+        self.sessions.clear()
+
+    def session_info(self, thread_id: str) -> dict:
+        st = self.state.get(thread_id) or {}
+        sess = self.sessions.get(thread_id)
+        return {
+            "session_id": (sess.session_id if sess else "") or st.get("session_id", ""),
+            "live": bool(sess and sess.alive),
+            "cwd": st.get("cwd", ""),
+            "rules": st.get("rules") or [],
+        }

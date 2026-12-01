@@ -10,8 +10,10 @@ import json
 import logging
 import mimetypes
 import os
+import shlex
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Optional
 
@@ -90,6 +92,18 @@ def _cmd_worker(args: argparse.Namespace) -> None:
         cli_command=args.cli_command,
         preset=args.cli_preset,
         timeout=args.timeout,
+        idle_timeout=args.idle_timeout,
+        claude_bin=args.claude_bin,
+        workdir=args.workdir,
+        effort=args.effort,
+        permission_mode=args.permission_mode,
+        state_dir=args.state_dir,
+        policy_file=args.policy_file,
+        max_duration=args.max_duration,
+        max_live_sessions=args.max_live_sessions,
+        session_idle_close=args.session_idle_close,
+        add_dirs=[d for d in (args.add_dir or []) if d],
+        claude_args=shlex.split(args.claude_args) if args.claude_args else [],
     )
 
     runner = WorkerRunner(
@@ -109,6 +123,8 @@ def _cmd_worker(args: argparse.Namespace) -> None:
         verbose=args.verbose,
         max_artifact_mb=args.max_artifact_mb,
         artifact_inbox_dir=args.artifact_inbox_dir,
+        auto_download_recent=args.auto_download_recent,
+        max_inline_reply=args.max_inline_reply,
     )
     asyncio.run(runner.connect())
 
@@ -202,60 +218,67 @@ def _cmd_artifact(args: argparse.Namespace) -> None:
     token = _resolve_cli_token(args)
 
     if args.artifact_action == "upload":
+        from agentloom.transfer import TransferError, upload_file_sync
+
         fpath = os.path.abspath(os.path.expanduser(args.file_path))
-        if not os.path.isfile(fpath):
+        if not os.path.exists(fpath):
             print(f"[agentloom] File not found: {fpath}", file=sys.stderr)
             sys.exit(1)
-        filename = sanitize_artifact_filename(args.filename or os.path.basename(fpath))
-        mime_type, _ = mimetypes.guess_type(filename)
-        with open(fpath, "rb") as f:
-            raw_bytes = f.read()
-        body = {
-            "filename": filename,
-            "content_base64": base64.b64encode(raw_bytes).decode("ascii"),
-            "thread_id": (args.thread_id or "").strip() or None,
-            "content_type": mime_type or "application/octet-stream",
-        }
-        res = _http_json("POST", f"{base_url}/api/artifacts", token, body=body)
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+
+        def _progress(done: int, total: int) -> None:
+            if total:
+                print(f"\r[agentloom] uploading {done * 100 // total}% ({done}/{total} B)", end="", file=sys.stderr)
+
+        try:
+            art = upload_file_sync(
+                base_url,
+                token,
+                fpath,
+                filename=(args.filename or None),
+                thread_id=(args.thread_id or "").strip() or None,
+                on_progress=_progress,
+            )
+        except TransferError as exc:
+            print(f"\n[agentloom] Upload failed: {exc}", file=sys.stderr)
+            sys.exit(1)
+        print("", file=sys.stderr)
+        print(json.dumps({"ok": True, "artifact": art}, ensure_ascii=False, indent=2))
     elif args.artifact_action == "list":
         tid = (args.thread_id or "").strip()
         qs = f"?thread_id={urllib.request.quote(tid)}" if tid else ""
         res = _http_json("GET", f"{base_url}/api/artifacts{qs}", token)
         print(json.dumps(res, ensure_ascii=False, indent=2))
     elif args.artifact_action == "download":
+        from agentloom.transfer import download_artifact_sync
+
         aid = args.artifact_id.strip()
-        meta = _http_json("GET", f"{base_url}/api/artifacts/{aid}", token)
-        req = urllib.request.Request(
-            f"{base_url}/api/artifacts/{aid}/download",
-            headers={"X-Token": token, "User-Agent": f"agentloom-cli/{__version__}"},
-            method="GET",
-        )
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            raw_bytes = resp.read()
-        sha = hashlib.sha256(raw_bytes).hexdigest()
-        out_path = args.output or sanitize_artifact_filename(meta.get("filename") or f"{aid}.bin")
-        out_abs = os.path.abspath(out_path)
-        os.makedirs(os.path.dirname(out_abs), exist_ok=True)
-        with open(out_abs, "wb") as f:
-            f.write(raw_bytes)
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "artifact_id": aid,
-                    "filename": meta.get("filename"),
-                    "save_path": out_abs,
-                    "size_bytes": len(raw_bytes),
-                    "sha256": sha,
-                    "sha256_match": sha == meta.get("sha256"),
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        dest = args.output or "."
+        res = download_artifact_sync(base_url, token, aid, dest)
+        print(json.dumps({"ok": True, "artifact_id": aid, **res}, ensure_ascii=False, indent=2))
     else:
         raise ValueError(f"Unsupported artifact action: {args.artifact_action}")
+
+
+def _cmd_memory(args: argparse.Namespace) -> None:
+    raw_url = (getattr(args, "url", None) or os.environ.get("AGENTLOOM_URL") or "").strip()
+    if not raw_url:
+        print("[agentloom] Hub URL required via --url or AGENTLOOM_URL", file=sys.stderr)
+        sys.exit(1)
+    base_url = to_http_url(raw_url)
+    token = _resolve_cli_token(args)
+    if args.memory_action == "list":
+        qs = urllib.parse.urlencode({k: v for k, v in {"q": args.query, "scope": args.scope}.items() if v})
+        res = _http_json("GET", f"{base_url}/api/memories" + (f"?{qs}" if qs else ""), token)
+    elif args.memory_action == "add":
+        res = _http_json(
+            "POST",
+            f"{base_url}/api/memories",
+            token,
+            body={"scope": args.scope or "global", "title": args.title or "", "content": args.content},
+        )
+    else:
+        res = _http_json("DELETE", f"{base_url}/api/memories/{args.memory_id}", token)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -279,14 +302,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_worker.add_argument(
         "--adapter",
         default="hermes",
-        choices=["hermes", "openai", "qwenpaw", "cli", "echo"],
+        choices=["claude", "hermes", "openai", "qwenpaw", "cli", "echo"],
         help="Backend agent adapter",
     )
     p_worker.add_argument("--token", default="", help="Worker or admin token")
     p_worker.add_argument("--token-file", default="", help="Path to file containing token")
     p_worker.add_argument("--api-url", default=None, help="Backend HTTP API base URL")
     p_worker.add_argument("--api-key", default=None, help="Backend HTTP API key")
-    p_worker.add_argument("--model", default=None, help="Model name for openai adapter")
+    p_worker.add_argument("--model", default=None, help="Model (openai adapter; default model for claude adapter)")
     p_worker.add_argument("--system-prompt", default=None, help="System prompt for openai adapter")
     p_worker.add_argument("--hermes-env", default="~/.hermes/.env", help="Hermes .env file path")
     p_worker.add_argument("--hermes-bin", default="hermes", help="Hermes CLI binary")
@@ -301,13 +324,33 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="Comma-separated keywords/regex requiring admin approval before execution",
     )
-    p_worker.add_argument("--approval-timeout", type=int, default=180, help="Approval wait timeout in seconds")
-    p_worker.add_argument("--timeout", type=int, default=300, help="Execution timeout in seconds")
-    p_worker.add_argument("--max-concurrent", type=int, default=1, help="Max concurrent tasks")
+    p_worker.add_argument("--approval-timeout", type=int, default=1800, help="Seconds to wait for a human decision (0 = forever)")
+    p_worker.add_argument("--timeout", type=int, default=0, help="Hard cap per task in seconds (0 = none)")
+    p_worker.add_argument("--idle-timeout", type=int, default=0, help="Interrupt a task after N seconds without any output (0 = off)")
+    p_worker.add_argument("--max-concurrent", type=int, default=2, help="Max concurrent tasks (different threads)")
     p_worker.add_argument("--dry-run", action="store_true", help="Echo received prompts without invoking backend")
     p_worker.add_argument("--verbose", action="store_true", help="Enable debug logging")
-    p_worker.add_argument("--max-artifact-mb", type=int, default=10, help="Max artifact size (MB) for worker bridge")
+    p_worker.add_argument("--max-artifact-mb", type=int, default=4096, help="Max artifact size (MB) for worker bridge")
     p_worker.add_argument("--artifact-inbox-dir", default=None, help="Directory for auto-downloaded thread artifacts")
+    p_worker.add_argument("--auto-download-recent", type=int, default=10, help="Auto-download this many recent thread files")
+    p_worker.add_argument("--max-inline-reply", type=int, default=200000, help="Replies longer than this are uploaded as a file")
+    g_claude = p_worker.add_argument_group("claude adapter")
+    g_claude.add_argument("--claude-bin", default="claude", help="Claude Code executable (keep your egress wrapper here)")
+    g_claude.add_argument("--workdir", default="~", help="Default working directory for sessions")
+    g_claude.add_argument("--effort", default="", help="Default effort: low|medium|high|xhigh|max")
+    g_claude.add_argument(
+        "--permission-mode",
+        default="manual",
+        choices=["manual", "acceptEdits", "yolo", "plan", "auto", "dontAsk"],
+        help="Default permission mode (yolo = approve everything except policy guard rails)",
+    )
+    g_claude.add_argument("--state-dir", default="", help="Where thread→session state is kept")
+    g_claude.add_argument("--policy-file", default="", help="JSON tool policy (extends built-in guard rails)")
+    g_claude.add_argument("--max-duration", type=int, default=0, help="Interrupt a turn after N seconds (0 = never)")
+    g_claude.add_argument("--max-live-sessions", type=int, default=2, help="Claude processes kept alive at once")
+    g_claude.add_argument("--session-idle-close", type=int, default=1800, help="Close idle Claude processes after N seconds")
+    g_claude.add_argument("--add-dir", action="append", default=[], help="Extra directory Claude may access (repeatable)")
+    g_claude.add_argument("--claude-args", default="", help="Extra raw arguments passed to claude")
     p_worker.set_defaults(func=_cmd_worker)
 
     # mcp
@@ -365,6 +408,25 @@ def build_parser() -> argparse.ArgumentParser:
     art_dl.add_argument("artifact_id", help="Artifact ID")
     art_dl.add_argument("--output", "-o", default="", help="Destination file path")
     art_dl.set_defaults(func=_cmd_artifact)
+
+    # memory
+    p_mem = sub.add_parser("memory", help="List, add or delete shared long-term memories")
+    p_mem.add_argument("--url", default=None, help="Hub HTTP URL (or AGENTLOOM_URL)")
+    p_mem.add_argument("--token", default="", help="Operator token (or AGENTLOOM_TOKEN)")
+    p_mem.add_argument("--token-file", default="", help="Path to file containing token")
+    mem_sub = p_mem.add_subparsers(dest="memory_action", required=True)
+    mem_ls = mem_sub.add_parser("list", help="List/search memories")
+    mem_ls.add_argument("--query", "-q", default="", help="Full-text query")
+    mem_ls.add_argument("--scope", default="", help="Comma-separated scopes (global, project:x, agent:y)")
+    mem_ls.set_defaults(func=_cmd_memory)
+    mem_add = mem_sub.add_parser("add", help="Add a memory")
+    mem_add.add_argument("content", help="Memory text")
+    mem_add.add_argument("--title", default="", help="Short title")
+    mem_add.add_argument("--scope", default="global", help="global | project:<name> | agent:<name>")
+    mem_add.set_defaults(func=_cmd_memory)
+    mem_rm = mem_sub.add_parser("delete", help="Delete a memory by id")
+    mem_rm.add_argument("memory_id")
+    mem_rm.set_defaults(func=_cmd_memory)
 
     return parser
 
