@@ -91,7 +91,8 @@ function aprCard(a,inline){const p=a.payload||{},opts=p.options||['allow_once','
  const title=isTool?`${esc(a.target_agent)} 想要${verb}`:esc(a.summary||a.action);
  let detail='';if(isTool){if(n==='Bash'||n==='PowerShell')detail=`<pre class="pre">$ ${esc(clip(inp.command||'',3000))}</pre>`;else if(n==='Edit'||n==='MultiEdit'||n==='Write')detail=`<div class="note">${esc(inp.file_path||'')}</div>${diffBlock(editDiff(n,inp).lines)}`;else detail=`<pre class="pre">${esc(clip(toolSummary(n,inp),1200))}</pre>`}
  else detail=`<div class="note">${esc(a.requester)} 请求执行 ${esc(a.action)}</div>`;
- const lbl={allow_once:'允许',allow_always:'总是允许（此命令/文件）',deny:'拒绝'},key={allow_once:'1',allow_always:'2',deny:'3'};
+ const always=(n==='Bash'||n==='PowerShell')?'总是允许这条命令':(inp.file_path||inp.notebook_path||inp.path)?'总是允许此文件':inp.url?'总是允许此网址':'总是允许此工具';
+ const lbl={allow_once:'允许',allow_always:always,deny:'拒绝'},key={allow_once:'1',allow_always:'2',deny:'3'};
  const btns=canDecide(a)?opts.map(o=>`<button type="button" class="btn sm${o==='allow_once'?' pri':o==='deny'?' no':''}" data-d="${o}" data-id="${esc(a.id)}">${lbl[o]||esc(o)}${inline?`<kbd>${key[o]||''}</kbd>`:''}</button>`).join(''):'<span class="note">等待有权限的人审批</span>';
  const where=!inline&&a.thread_id&&a.thread_id!==cur?`<div class="where">对话：${esc((threads[a.thread_id]||{}).topic||a.thread_id)} · <button type="button" class="more" data-goto="${esc(a.thread_id)}">前往</button></div>`:'';
  return`<div class="apr"><div class="at">${title}${p.description&&isTool?` <small>· ${esc(p.description)}</small>`:''}</div>${p.reason?`<div class="why">⚠ ${esc(p.reason)}</div>`:''}${detail}<div class="ab">${btns}</div>${where}</div>`}

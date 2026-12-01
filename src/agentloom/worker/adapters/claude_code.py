@@ -316,8 +316,9 @@ class ClaudeCodeAdapter(BaseAdapter):
             permission_mode=claude_mode,
             resume_session_id=resume_id,
             new_session_id="" if resume_id else str(uuid.uuid4()),
-            add_dirs=list(dict.fromkeys(self.add_dirs + list(st.get("add_dirs") or []))),
-            allowed_tools=list(dict.fromkeys(st.get("rules") or [])),
+            # Only operator-configured dirs; per-thread "always allow" is enforced exactly by the host
+            # (host_rules), never by broad CLI rules (legacy st["rules"]/["add_dirs"] are ignored).
+            add_dirs=list(dict.fromkeys(self.add_dirs)),
             append_system_prompt=self._system_prompt(eff["system_prompt"]),
             extra_args=self.extra_args,
         )
@@ -413,17 +414,12 @@ class ClaudeCodeAdapter(BaseAdapter):
         if choice in ("allow_once", "approved", "allow"):
             return {"behavior": "allow", "updatedInput": updated}
         if choice == "allow_always" and not forced_reason:
-            rules, dirs = rules_from_suggestions(suggestions)
-            st["rules"] = list(dict.fromkeys((st.get("rules") or []) + rules))
-            st["add_dirs"] = list(dict.fromkeys((st.get("add_dirs") or []) + dirs))
+            # Remember exactly this command / file path. Claude Code's own suggestions are prefix
+            # wildcards (e.g. "ssh host *") and are deliberately NOT applied.
             if key not in remembered:
                 st["host_rules"] = remembered + [key]
             self._save_state()
-            perms = [{**s, "destination": "session"} for s in suggestions if isinstance(s, dict)]
-            resp: dict = {"behavior": "allow", "updatedInput": updated}
-            if perms:
-                resp["updatedPermissions"] = perms
-            return resp
+            return {"behavior": "allow", "updatedInput": updated}
         if choice == "allow_always":
             return {"behavior": "allow", "updatedInput": updated}
         return {"behavior": "deny", "message": note or "用户拒绝了这次操作"}

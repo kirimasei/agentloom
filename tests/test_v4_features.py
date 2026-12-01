@@ -166,7 +166,7 @@ async def test_claude_worker_approvals_settings_interrupt(tmp_path):
             assert m2["content"] == "tool ok"
             assert any(it.get("type") == "tool" and it.get("ok") for it in m2["meta"]["timeline"])
             state = json.load(open(tmp_path / "state" / "threads.json"))[tid]
-            assert "Bash(x *)" in state["rules"]
+            assert not state.get("rules"), "CLI prefix-wildcard suggestions must not be persisted"
             assert ["Bash", "cmd", "ls -la"] in state["host_rules"]
 
             # 2b. the exact same command is now approved by the host without asking
