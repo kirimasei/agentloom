@@ -187,13 +187,53 @@ def _cmd_token(args: argparse.Namespace) -> None:
             "POST",
             f"{base_url}/api/tokens",
             admin_token,
-            body={"name": args.name, "role": args.role, "allowed_agents": allowed},
+            body={"name": args.name, "role": args.role, "allowed_agents": allowed, "kind": args.kind},
         )
+    elif args.token_action == "set-kind":
+        res = _http_json("PATCH", f"{base_url}/api/tokens/{args.token_id}", admin_token, body={"kind": args.kind})
     elif args.token_action == "revoke":
         res = _http_json("DELETE", f"{base_url}/api/tokens/{args.token_id}", admin_token)
     else:
         raise ValueError(f"Unsupported token action: {args.token_action}")
 
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def _admin_token_or_exit(args: argparse.Namespace) -> str:
+    tok = (getattr(args, "admin_token", "") or os.environ.get("AGENTLOOM_ADMIN_TOKEN") or "").strip()
+    if not tok:
+        print("[agentloom] Admin token required via --admin-token or AGENTLOOM_ADMIN_TOKEN", file=sys.stderr)
+        sys.exit(1)
+    return tok
+
+
+def _cmd_review(args: argparse.Namespace) -> None:
+    """Per-thread agent cross-review grants (智能体互审)."""
+    base_url = to_http_url(args.url)
+    admin_token = _admin_token_or_exit(args)
+    path = f"{base_url}/api/threads/{urllib.parse.quote(args.thread_id)}/agent-approvals"
+    if args.review_action == "grant":
+        approvers = [x.strip() for x in args.approvers.split(",") if x.strip()]
+        res = _http_json(
+            "PUT", path, admin_token,
+            body={"approvers": approvers, "minutes": args.minutes, "max_decisions": args.max_decisions},
+        )
+    elif args.review_action == "revoke":
+        res = _http_json("DELETE", path, admin_token)
+    else:
+        res = _http_json("GET", path, admin_token)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def _cmd_label(args: argparse.Namespace) -> None:
+    """Persistent admin display overrides for a node (survive worker reconnects and hub restarts)."""
+    base_url = to_http_url(args.url)
+    admin_token = _admin_token_or_exit(args)
+    body = {k: getattr(args, k) for k in ("region", "color", "mono") if getattr(args, k) is not None}
+    if not body:
+        print("[agentloom] Nothing to change: pass --region / --color / --mono (\"\" clears an override)", file=sys.stderr)
+        sys.exit(1)
+    res = _http_json("PATCH", f"{base_url}/api/agents/{urllib.parse.quote(args.agent)}/meta", admin_token, body=body)
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 
@@ -381,11 +421,46 @@ def build_parser() -> argparse.ArgumentParser:
     tok_create.add_argument("--name", required=True, help="Human-friendly label")
     tok_create.add_argument("--role", default="operator", choices=["admin", "operator", "worker"])
     tok_create.add_argument("--allowed-agents", default="*", help="Comma-separated node whitelist or *")
+    tok_create.add_argument(
+        "--kind", default="", choices=["", "human", "agent"],
+        help="Mark AI-agent tokens (e.g. MCP clients) as 'agent' so approval decisions follow the grant rules",
+    )
     tok_create.set_defaults(func=_cmd_token)
+
+    tok_kind = tok_sub.add_parser("set-kind", help="Mark an existing token as human or agent")
+    tok_kind.add_argument("token_id", help="Token ID (tok_...)")
+    tok_kind.add_argument("kind", choices=["human", "agent", ""])
+    tok_kind.set_defaults(func=_cmd_token)
 
     tok_revoke = tok_sub.add_parser("revoke", help="Revoke a token by ID")
     tok_revoke.add_argument("token_id", help="Token ID to revoke")
     tok_revoke.set_defaults(func=_cmd_token)
+
+    # review (agent-to-agent approvals)
+    p_rev = sub.add_parser("review", help="Per-thread agent cross-review grants (admin only)")
+    p_rev.add_argument("--url", required=True, help="Hub HTTP URL")
+    p_rev.add_argument("--admin-token", default="", help="Admin token (or AGENTLOOM_ADMIN_TOKEN)")
+    rev_sub = p_rev.add_subparsers(dest="review_action", required=True)
+    rev_grant = rev_sub.add_parser("grant", help="Let named agents decide each other's non-high-risk approvals")
+    rev_grant.add_argument("thread_id")
+    rev_grant.add_argument("--approvers", required=True, help="Comma-separated agent/token names (or *)")
+    rev_grant.add_argument("--minutes", type=int, default=120)
+    rev_grant.add_argument("--max-decisions", type=int, default=20)
+    rev_grant.set_defaults(func=_cmd_review)
+    for action in ("revoke", "show"):
+        sp = rev_sub.add_parser(action, help=f"{action} the grant of a thread")
+        sp.add_argument("thread_id")
+        sp.set_defaults(func=_cmd_review)
+
+    # label (persistent display overrides)
+    p_lab = sub.add_parser("label", help="Set persistent region/color/mono for a node (admin only)")
+    p_lab.add_argument("agent", help="Node name")
+    p_lab.add_argument("--url", required=True, help="Hub HTTP URL")
+    p_lab.add_argument("--admin-token", default="", help="Admin token (or AGENTLOOM_ADMIN_TOKEN)")
+    p_lab.add_argument("--region", default=None)
+    p_lab.add_argument("--color", default=None)
+    p_lab.add_argument("--mono", default=None)
+    p_lab.set_defaults(func=_cmd_label)
 
     # artifact
     p_art = sub.add_parser("artifact", help="Upload, list, or download Hub artifacts")

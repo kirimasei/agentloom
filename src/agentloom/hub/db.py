@@ -138,6 +138,32 @@ class HubDatabase:
             if "meta" not in cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, id)")
+            tok_cols = {row[1] for row in conn.execute("PRAGMA table_info(tokens)").fetchall()}
+            if "kind" not in tok_cols:
+                # '' = legacy (operators are treated as humans, workers as agents); 'human' | 'agent'
+                conn.execute("ALTER TABLE tokens ADD COLUMN kind TEXT NOT NULL DEFAULT ''")
+            apr_cols = {row[1] for row in conn.execute("PRAGMA table_info(approvals)").fetchall()}
+            if "decider_kind" not in apr_cols:
+                conn.execute("ALTER TABLE approvals ADD COLUMN decider_kind TEXT NOT NULL DEFAULT ''")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS agent_profiles (
+                    name TEXT PRIMARY KEY,
+                    overrides TEXT NOT NULL DEFAULT '{}',
+                    updated_by TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS approval_grants (
+                    thread_id TEXT PRIMARY KEY,
+                    approvers TEXT NOT NULL DEFAULT '[]',
+                    expires_at REAL NOT NULL DEFAULT 0,
+                    max_decisions INTEGER NOT NULL DEFAULT 0,
+                    used INTEGER NOT NULL DEFAULT 0,
+                    created_by TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tokens_hash ON tokens(token_hash)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_artifacts_thread ON artifacts(thread_id, created_at)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, created_at)")
@@ -384,16 +410,20 @@ class HubDatabase:
         token_hash: str,
         token_prefix: str,
         allowed_agents: list[str],
+        kind: str = "",
     ) -> dict:
         created_at = _now()
         conn = self._connect()
         try:
             conn.execute(
                 """
-                INSERT INTO tokens (id, name, role, token_hash, token_prefix, allowed_agents, created_at, revoked)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+                INSERT INTO tokens (id, name, role, token_hash, token_prefix, allowed_agents, created_at, revoked, kind)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
                 """,
-                (token_id, name, role, token_hash, token_prefix, json.dumps(allowed_agents, ensure_ascii=False), created_at),
+                (
+                    token_id, name, role, token_hash, token_prefix,
+                    json.dumps(allowed_agents, ensure_ascii=False), created_at, kind,
+                ),
             )
             conn.commit()
         finally:
@@ -406,13 +436,14 @@ class HubDatabase:
             "allowed_agents": allowed_agents,
             "created_at": created_at,
             "revoked": False,
+            "kind": kind,
         }
 
     def list_tokens_sync(self) -> list[dict]:
         conn = self._connect()
         try:
             rows = conn.execute(
-                "SELECT id, name, role, token_prefix, allowed_agents, created_at, revoked FROM tokens ORDER BY created_at DESC"
+                "SELECT id, name, role, token_prefix, allowed_agents, created_at, revoked, kind FROM tokens ORDER BY created_at DESC"
             ).fetchall()
             return [
                 {
@@ -423,6 +454,7 @@ class HubDatabase:
                     "allowed_agents": _loads(r["allowed_agents"], ["*"]),
                     "created_at": r["created_at"],
                     "revoked": bool(r["revoked"]),
+                    "kind": r["kind"] or "",
                 }
                 for r in rows
             ]
@@ -433,7 +465,7 @@ class HubDatabase:
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT id, name, role, token_prefix, allowed_agents, created_at, revoked FROM tokens WHERE token_hash=?",
+                "SELECT id, name, role, token_prefix, allowed_agents, created_at, revoked, kind FROM tokens WHERE token_hash=?",
                 (token_hash,),
             ).fetchone()
             if not row or row["revoked"]:
@@ -446,7 +478,98 @@ class HubDatabase:
                 "allowed_agents": _loads(row["allowed_agents"], ["*"]),
                 "created_at": row["created_at"],
                 "revoked": bool(row["revoked"]),
+                "kind": row["kind"] or "",
             }
+        finally:
+            conn.close()
+
+    def set_token_kind_sync(self, token_id: str, kind: str) -> bool:
+        conn = self._connect()
+        try:
+            cur = conn.execute("UPDATE tokens SET kind=? WHERE id=?", (kind, token_id))
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+    # ── Agent display profiles (admin overrides, win over worker-reported meta) ──
+    def load_agent_profiles_sync(self) -> dict[str, dict]:
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT name, overrides FROM agent_profiles").fetchall()
+            return {r["name"]: _loads(r["overrides"], {}) for r in rows}
+        finally:
+            conn.close()
+
+    def save_agent_profile_sync(self, name: str, overrides: dict, updated_by: str = "") -> None:
+        conn = self._connect()
+        try:
+            if overrides:
+                conn.execute(
+                    """
+                    INSERT INTO agent_profiles (name, overrides, updated_by, updated_at) VALUES (?, ?, ?, ?)
+                    ON CONFLICT(name) DO UPDATE SET overrides=excluded.overrides,
+                        updated_by=excluded.updated_by, updated_at=excluded.updated_at
+                    """,
+                    (name, json.dumps(overrides, ensure_ascii=False), updated_by, _now()),
+                )
+            else:
+                conn.execute("DELETE FROM agent_profiles WHERE name=?", (name,))
+            conn.commit()
+        finally:
+            conn.close()
+
+    # ── Agent-to-agent approval grants (per thread, set by humans) ──────
+    def _row_to_grant(self, r: sqlite3.Row) -> dict:
+        return {
+            "thread_id": r["thread_id"],
+            "approvers": _loads(r["approvers"], []),
+            "expires_at": float(r["expires_at"] or 0),
+            "max_decisions": int(r["max_decisions"] or 0),
+            "used": int(r["used"] or 0),
+            "created_by": r["created_by"],
+            "created_at": r["created_at"],
+        }
+
+    def load_approval_grants_sync(self) -> dict[str, dict]:
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT * FROM approval_grants").fetchall()
+            return {r["thread_id"]: self._row_to_grant(r) for r in rows}
+        finally:
+            conn.close()
+
+    def save_approval_grant_sync(self, grant: dict) -> None:
+        conn = self._connect()
+        try:
+            conn.execute(
+                """
+                INSERT INTO approval_grants (thread_id, approvers, expires_at, max_decisions, used, created_by, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(thread_id) DO UPDATE SET approvers=excluded.approvers, expires_at=excluded.expires_at,
+                    max_decisions=excluded.max_decisions, used=excluded.used,
+                    created_by=excluded.created_by, created_at=excluded.created_at
+                """,
+                (
+                    grant["thread_id"],
+                    json.dumps(grant.get("approvers") or [], ensure_ascii=False),
+                    float(grant.get("expires_at") or 0),
+                    int(grant.get("max_decisions") or 0),
+                    int(grant.get("used") or 0),
+                    grant.get("created_by") or "",
+                    grant.get("created_at") or _now(),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def delete_approval_grant_sync(self, thread_id: str) -> bool:
+        conn = self._connect()
+        try:
+            cur = conn.execute("DELETE FROM approval_grants WHERE thread_id=?", (thread_id,))
+            conn.commit()
+            return cur.rowcount > 0
         finally:
             conn.close()
 
@@ -724,6 +847,7 @@ class HubDatabase:
             "payload": _loads(r["payload"], {}),
             "status": r["status"],
             "decided_by": r["decided_by"],
+            "decider_kind": (r["decider_kind"] if "decider_kind" in r.keys() else "") or "",
             "decision_note": r["decision_note"],
             "created_at": r["created_at"],
             "decided_at": r["decided_at"],
@@ -763,6 +887,7 @@ class HubDatabase:
             "payload": payload or {},
             "status": "pending",
             "decided_by": "",
+            "decider_kind": "",
             "decision_note": "",
             "created_at": created_at,
             "decided_at": "",
@@ -808,6 +933,7 @@ class HubDatabase:
         decision: str,
         decided_by: str,
         note: str = "",
+        decider_kind: str = "",
     ) -> Optional[dict]:
         decided_at = _now()
         conn = self._connect()
@@ -815,10 +941,10 @@ class HubDatabase:
             cur = conn.execute(
                 """
                 UPDATE approvals
-                SET status=?, decided_by=?, decision_note=?, decided_at=?
+                SET status=?, decided_by=?, decision_note=?, decided_at=?, decider_kind=?
                 WHERE id=? AND status='pending'
                 """,
-                (decision, decided_by, note, decided_at, approval_id),
+                (decision, decided_by, note, decided_at, decider_kind, approval_id),
             )
             conn.commit()
             if cur.rowcount == 0:

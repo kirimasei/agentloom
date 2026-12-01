@@ -188,6 +188,38 @@ TOOLS = [
         },
     },
     {
+        "name": "agentloom_list_approvals",
+        "description": (
+            "List approval requests (default: pending). Use it to review other agents' requests when the human "
+            "has enabled agent cross-review (智能体互审) on a thread; 'grant' shows whether you may decide there."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "default": "pending", "description": "pending/approved/rejected/expired or empty for all"},
+                "thread_id": {"type": "string", "description": "Optional thread ID filter"},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "agentloom_decide_approval",
+        "description": (
+            "Approve or reject another agent's approval request. Only works on threads where a human enabled "
+            "agent cross-review and lists you as a reviewer; never for your own requests or high-risk "
+            "(policy-forced) actions, which stay with humans. A concrete reason is mandatory."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "approval_id": {"type": "string"},
+                "decision": {"type": "string", "enum": ["approved", "rejected"]},
+                "note": {"type": "string", "description": "Why the request is (not) compliant / safe / necessary"},
+            },
+            "required": ["approval_id", "decision", "note"],
+        },
+    },
+    {
         "name": "agentloom_memory_search",
         "description": "Search the shared long-term memory (facts, decisions, preferences saved by humans and agents).",
         "inputSchema": {
@@ -273,6 +305,8 @@ class AgentLoomMCPClient:
             "Authorization": f"Bearer {self.token}",
             "Accept": "*/*",
             "User-Agent": f"agentloom-mcp/{__version__}",
+            # Lets the hub treat decisions made through MCP as AI-agent decisions (grant rules apply).
+            "X-AgentLoom-Client": "mcp",
         }
         if data is not None:
             headers["Content-Type"] = "application/json"
@@ -489,6 +523,35 @@ class AgentLoomMCPClient:
                 "approval": approval,
                 "note": f"Approval {apr_id} still pending after {timeout}s.",
             }
+
+        if name == "agentloom_list_approvals":
+            status = (args.get("status") if args.get("status") is not None else "pending").strip()
+            qs = []
+            if status:
+                qs.append(f"status={urllib.parse.quote(status)}")
+            tid = (args.get("thread_id") or "").strip()
+            if tid:
+                qs.append(f"thread_id={urllib.parse.quote(tid)}")
+            res = self.api_request("GET", "/api/approvals" + ("?" + "&".join(qs) if qs else ""), timeout=20)
+            if tid and "error" not in res:
+                grant = self.api_request("GET", f"/api/threads/{urllib.parse.quote(tid)}/agent-approvals", timeout=15)
+                res["grant"] = grant.get("grant") if isinstance(grant, dict) else None
+            return res
+
+        if name == "agentloom_decide_approval":
+            aid = (args.get("approval_id") or "").strip()
+            decision = (args.get("decision") or "").strip().lower()
+            note = (args.get("note") or "").strip()
+            if not aid or decision not in ("approved", "rejected"):
+                return {"error": "approval_id and decision (approved/rejected) are required"}
+            if len(note) < 4:
+                return {"error": "a concrete reason (note) is required"}
+            return self.api_request(
+                "POST",
+                f"/api/approvals/{urllib.parse.quote(aid)}/decide",
+                body={"decision": decision, "note": note},
+                timeout=20,
+            )
 
         if name == "agentloom_memory_search":
             params = {"q": (args.get("query") or "").strip(), "limit": int(args.get("limit") or 30)}

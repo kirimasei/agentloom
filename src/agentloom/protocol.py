@@ -56,6 +56,45 @@ def extract_artifact_upload_directives(content: str) -> list[tuple[str, Optional
     return directives
 
 
+APPROVAL_DIRECTIVE_PATTERN = re.compile(
+    r"^[ \t]*\[\[(APPROVE|REJECT):\s*(apr_[A-Za-z0-9_]+)\s*(?:\|\s*([^\]\n]*?))?\s*\]\][ \t]*$",
+    re.MULTILINE,
+)
+
+
+def extract_approval_directives(content: str) -> list[tuple[str, str, str]]:
+    """[(decision 'approved'|'rejected', approval_id, note)] from [[APPROVE: id | why]] / [[REJECT: id | why]] lines."""
+    text = re.sub(r"```[\s\S]*?```", " ", content or "")
+    out: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for verb, aid, note in APPROVAL_DIRECTIVE_PATTERN.findall(text):
+        if aid in seen:
+            continue
+        seen.add(aid)
+        out.append(("approved" if verb == "APPROVE" else "rejected", aid, (note or "").strip()))
+    return out
+
+
+def format_pending_approvals(items: list[dict]) -> str:
+    """Prompt block listing approvals this agent may decide (thread has an active human grant)."""
+    if not items:
+        return ""
+    lines = [
+        "[待你审查的审批请求]（用户已在本线程开启智能体互审。请独立判断请求是否合规、必要、安全；"
+        "不确定就拒绝并说明。决定写在最终回复里、单独一行："
+        "`[[APPROVE: <id> | 理由]]` 或 `[[REJECT: <id> | 理由]]`，理由必填）"
+    ]
+    for a in items[:10]:
+        line = f"- #{a.get('id')} 来自 {a.get('requester')}"
+        if a.get("target_agent") and a.get("target_agent") != a.get("requester"):
+            line += f"（目标节点 {a.get('target_agent')}）"
+        line += f"：{a.get('action')} — {str(a.get('summary') or '')[:400]}"
+        if a.get("input"):
+            line += f"\n  输入: {str(a.get('input'))[:800]}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
 MEMORY_BLOCK_PATTERN = re.compile(
     r"^[ \t]*\[\[MEMORY:\s*([^\]|\n]+?)\s*(?:\|\s*([^\]\n]*?))?\s*\]\][ \t]*\n(.*?)\n?[ \t]*\[\[/MEMORY\]\][ \t]*$",
     re.MULTILINE | re.DOTALL,

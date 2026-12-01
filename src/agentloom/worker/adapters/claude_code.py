@@ -22,6 +22,7 @@ import time
 import uuid
 from typing import Optional
 
+from agentloom.protocol import format_pending_approvals
 from agentloom.worker.adapters import BaseAdapter, RunContext, RunResult, UnsolicitedHandler
 from agentloom.worker.claude.policy import ToolPolicy
 from agentloom.worker.claude.session import (
@@ -502,6 +503,9 @@ class ClaudeCodeAdapter(BaseAdapter):
                     for a in ctx.attachments
                 )
             )
+        approvals_block = format_pending_approvals((ctx.raw_msg or {}).get("pending_approvals") or [])
+        if approvals_block:
+            parts.append(approvals_block)
         parts.append(f"[来自 {ctx.sender} 的消息]\n{ctx.content}")
         return "\n\n".join(parts)
 

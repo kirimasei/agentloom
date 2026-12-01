@@ -324,14 +324,27 @@ class ControlRequest(BaseModel):
 
 
 class UpdateAgentMetaRequest(BaseModel):
+    """None = leave unchanged, "" = drop the admin override (fall back to what the worker reports)."""
     color: Optional[str] = None
     region: Optional[str] = None
+    mono: Optional[str] = None
 
 
 class CreateTokenRequest(BaseModel):
     name: str
     role: str = "operator"
     allowed_agents: list[str] = ["*"]
+    kind: str = ""
+
+
+class UpdateTokenRequest(BaseModel):
+    kind: str
+
+
+class AgentApprovalGrantRequest(BaseModel):
+    approvers: list[str]
+    minutes: int = 120
+    max_decisions: int = 20
 
 
 class ArtifactUploadRequest(BaseModel):
@@ -421,6 +434,82 @@ class HubState:
         self.worker_request_approvals: dict[tuple[str, str], str] = {}
         self.upload_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.fs_pending: dict[str, asyncio.Future] = {}
+        # Admin-set display overrides (region/color/mono); persisted and win over worker-reported meta.
+        self.agent_profiles: dict[str, dict] = {}
+        # Per-thread human grants allowing named agents to decide each other's approvals.
+        self.approval_grants: dict[str, dict] = {}
+
+    # ── agent-to-agent approvals ──────────────────────────────────────
+    def active_grant(self, thread_id: Optional[str]) -> Optional[dict]:
+        g = self.approval_grants.get(thread_id or "")
+        if not g:
+            return None
+        if g.get("expires_at") and time.time() > g["expires_at"]:
+            return None
+        if g.get("max_decisions") and g.get("used", 0) >= g["max_decisions"]:
+            return None
+        return g
+
+    def grant_view(self, thread_id: str) -> Optional[dict]:
+        g = self.approval_grants.get(thread_id)
+        if not g:
+            return None
+        out = dict(g)
+        out["active"] = self.active_grant(thread_id) is not None
+        out["remaining_seconds"] = max(0, int(g["expires_at"] - time.time())) if g.get("expires_at") else None
+        return out
+
+    @staticmethod
+    def approval_is_high_risk(approval: dict) -> bool:
+        """Policy-forced tool asks, pattern gates and explicitly high-risk requests always need a human."""
+        payload = approval.get("payload") or {}
+        return bool(
+            payload.get("risk") == "high"
+            or payload.get("kind") == "pattern"
+            or (payload.get("reason") or "").strip()
+            or (approval.get("action") or "").startswith("pattern:")
+        )
+
+    def agent_decision_error(self, decider: str, approval: dict) -> Optional[str]:
+        """Why ``decider`` (an AI agent) may NOT decide ``approval``; None if allowed."""
+        tid = approval.get("thread_id")
+        if not tid:
+            return "不属于任何线程的审批只能由人类处理"
+        grant = self.active_grant(tid)
+        if not grant:
+            return "该线程未开启智能体互审（或已过期/次数已用完），需要人类审批"
+        approvers = grant.get("approvers") or []
+        if "*" not in approvers and decider not in approvers:
+            return f"{decider} 不在该线程的互审名单中"
+        if decider in ((approval.get("target_agent") or ""), (approval.get("requester") or "")):
+            return "不能审批自己发起或针对自己的请求"
+        if self.approval_is_high_risk(approval):
+            return "高危操作（策略强制确认 / 规则命中 / risk=high）只能由人类审批"
+        return None
+
+    async def pending_approvals_for_agent(self, agent: str, thread_id: str) -> list[dict]:
+        if not self.active_grant(thread_id):
+            return []
+        rows = await self.db.run(self.db.list_approvals_sync, "pending", thread_id, 20)
+        out = []
+        for a in rows:
+            if self.agent_decision_error(agent, a) is None:
+                payload = a.get("payload") or {}
+                out.append(
+                    {
+                        "id": a["id"],
+                        "requester": a["requester"],
+                        "target_agent": a["target_agent"],
+                        "action": a["action"],
+                        "summary": a["summary"],
+                        "tool_name": payload.get("tool_name") or "",
+                        "input": json.dumps(payload.get("input"), ensure_ascii=False, default=str)[:1500]
+                        if payload.get("input") is not None
+                        else "",
+                        "created_at": a["created_at"],
+                    }
+                )
+        return out
 
     async def fs_call(self, agent: str, request: dict, timeout: float = 30.0) -> dict:
         """Relay a workspace file request to a worker and wait for its fs_response."""
@@ -532,7 +621,7 @@ class HubState:
                 "total_replies": info["stats"].total_replies,
                 "total_messages": info["stats"].total_messages,
                 "can_reply": info["stats"].can_reply(),
-                "meta": info.get("meta", {}),
+                "meta": {**(info.get("meta") or {}), **(self.agent_profiles.get(name) or {})},
                 "working": working,
                 "usage": info.get("usage"),
             }
@@ -767,6 +856,7 @@ class HubState:
         d = thread.to_dict()
         common = (self.thread_settings.get(thread.id) or {}).get("") or {}
         d["project"] = common.get("project", "")
+        d["agent_approvals"] = self.grant_view(thread.id)
         return d
 
     async def broadcast_thread_update(self, thread: Thread) -> None:
@@ -784,6 +874,7 @@ class HubState:
                 continue
             settings = self.effective_settings(thread.id, mentioned)
             memories = await self.memories_for(mentioned, thread.id, settings.get("project", ""))
+            pending_approvals = await self.pending_approvals_for_agent(mentioned, thread.id)
             run_id = f"run_{int(time.time())}_{secrets.token_hex(4)}"
             try:
                 await ws.send_text(
@@ -801,6 +892,7 @@ class HubState:
                             "thread_artifacts": thread_artifacts,
                             "settings": settings,
                             "memories": memories,
+                            "pending_approvals": pending_approvals,
                         },
                         ensure_ascii=False,
                         default=str,
@@ -1064,6 +1156,8 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         state.db.init_sync()
         _ = state.auth
         state.load_threads_from_db()
+        state.agent_profiles = state.db.load_agent_profiles_sync()
+        state.approval_grants = state.db.load_approval_grants_sync()
         task = asyncio.create_task(heartbeat_checker())
         try:
             yield
@@ -1136,7 +1230,7 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
 
     @app.post("/api/tokens")
     async def api_create_token(req: CreateTokenRequest, request: Request, _admin: Principal = Depends(require_admin)):
-        record = await state.auth.create_token(req.name, req.role, req.allowed_agents)
+        record = await state.auth.create_token(req.name, req.role, req.allowed_agents, kind=req.kind)
         base_url = str(request.base_url).rstrip("/")
         if req.role == "operator":
             record["mcp_config"] = build_mcp_config_snippet(base_url, record["token"], sender=req.name)
@@ -1144,6 +1238,15 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
             node_hint = req.allowed_agents[0] if req.allowed_agents and req.allowed_agents[0] != "*" else "my-node"
             record["worker_command"] = build_worker_command(base_url, record["token"], name=node_hint)
         return record
+
+    @app.patch("/api/tokens/{token_id}")
+    async def api_update_token(token_id: str, req: UpdateTokenRequest, _admin: Principal = Depends(require_admin)):
+        kind = (req.kind or "").strip().lower()
+        if kind not in ("", "human", "agent"):
+            raise HTTPException(status_code=400, detail="kind must be human, agent or empty")
+        if not await state.db.run(state.db.set_token_kind_sync, token_id, kind):
+            raise HTTPException(status_code=404, detail="Token not found")
+        return {"ok": True, "token_id": token_id, "kind": kind}
 
     @app.delete("/api/tokens/{token_id}")
     async def api_revoke_token(token_id: str, _admin: Principal = Depends(require_admin)):
@@ -1183,22 +1286,36 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         return {"ok": True, "agent": agent_name, "action": action}
 
     @app.patch("/api/agents/{agent_name}/meta")
-    async def update_agent_meta(agent_name: str, req: UpdateAgentMetaRequest, _admin: Principal = Depends(require_admin)):
-        if agent_name not in state.agents:
+    async def update_agent_meta(agent_name: str, req: UpdateAgentMetaRequest, admin: Principal = Depends(require_admin)):
+        if agent_name not in state.agents and agent_name not in state.agent_profiles:
             raise HTTPException(status_code=404, detail=f"Agent not found: {agent_name}")
-        meta = state.agents[agent_name].setdefault("meta", {})
+        overrides = dict(state.agent_profiles.get(agent_name) or {})
         if req.color is not None:
-            if req.color == "":
-                meta.pop("color", None)
+            if req.color.strip() == "":
+                overrides.pop("color", None)
             else:
                 norm = normalize_hex_color(req.color)
                 if not norm:
                     raise HTTPException(status_code=400, detail="meta.color must be a #rrggbb hex string")
-                meta["color"] = norm
+                overrides["color"] = norm
         if req.region is not None:
-            meta["region"] = req.region.strip()
+            if req.region.strip() == "":
+                overrides.pop("region", None)
+            else:
+                overrides["region"] = req.region.strip()[:80]
+        if req.mono is not None:
+            if req.mono.strip() == "":
+                overrides.pop("mono", None)
+            else:
+                overrides["mono"] = req.mono.strip()[:2].upper()
+        await state.db.run(state.db.save_agent_profile_sync, agent_name, overrides, admin.name)
+        if overrides:
+            state.agent_profiles[agent_name] = overrides
+        else:
+            state.agent_profiles.pop(agent_name, None)
         await state.broadcast_agents_update()
-        return {"ok": True, "agent": agent_name, "meta": meta}
+        reported = (state.agents.get(agent_name) or {}).get("meta") or {}
+        return {"ok": True, "agent": agent_name, "overrides": overrides, "meta": {**reported, **overrides}}
 
     # ── Threads & Messaging ───────────────────────────────────────────
     @app.get("/api/threads")
@@ -1743,6 +1860,7 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         await state.send_to_humans(
             {"type": "approval_created", "approval": record}, thread=target_thread, agent_scope=target_agent or None
         )
+        await notify_agent_reviewers(record)
         if target_thread:
             await state.broadcast_message(
                 "system",
@@ -1772,9 +1890,44 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
             raise HTTPException(status_code=403, detail="Approval outside token ACL scope")
         return record
 
-    @app.post("/api/approvals/{approval_id}/decide")
-    async def decide_approval(approval_id: str, req: DecideApprovalRequest, principal: Principal = Depends(require_operator)):
-        raw = (req.decision or "").strip().lower()
+    async def notify_agent_reviewers(record: dict) -> None:
+        """When a thread has an active grant, @mention eligible online reviewer agents for a new approval."""
+        tid = record.get("thread_id")
+        thread = state.threads.get(tid or "")
+        grant = state.active_grant(tid)
+        if not thread or not grant or state.approval_is_high_risk(record):
+            return
+        pool = list(state.agents.keys()) if "*" in grant["approvers"] else grant["approvers"]
+        reviewers = [
+            a for a in pool
+            if a in state.agents and state.is_agent_online(a) and state.agent_decision_error(a, record) is None
+        ][:2]
+        if not reviewers:
+            return
+        aid = record["id"]
+        text = (
+            f"[待互审 #{aid}] {' '.join('@' + r for r in reviewers)} 请审查 {record['requester']} 的请求"
+            f"（{record['action']}）：{(record.get('summary') or '')[:300]}\n"
+            f"批准回复 `[[APPROVE: {aid} | 理由]]`，拒绝回复 `[[REJECT: {aid} | 理由]]`（理由必填）。"
+        )
+        msg_obj = thread.add_message("system", text, reviewers, role="system")
+        await state.save_thread_and_message(thread, msg_obj)
+        await state.broadcast_message(
+            "system", text, reviewers, thread.id, role="system", thread=thread, msg_id=msg_obj.get("id")
+        )
+        await state.deliver_to_agents("system", text, reviewers, thread)
+
+    async def perform_decision(
+        approval_id: str,
+        raw_decision: str,
+        note_in: str,
+        updated_input: Optional[dict],
+        decider: str,
+        principal: Optional[Principal],
+        as_agent: bool,
+    ) -> dict:
+        """Apply a decision; humans follow token ACLs, AI agents need an active per-thread grant."""
+        raw = (raw_decision or "").strip().lower()
         if raw not in APPROVAL_DECISIONS:
             raise HTTPException(
                 status_code=400, detail="decision must be one of approved/rejected/allow_once/allow_always/deny"
@@ -1784,8 +1937,18 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         if not existing:
             raise HTTPException(status_code=404, detail="Approval not found")
         target_agent = (existing.get("target_agent") or "").strip()
-        if not principal.is_admin:
-            # Operators may decide approvals raised by nodes inside their ACL.
+        note = (note_in or "").strip()[:500]
+        if as_agent:
+            err = state.agent_decision_error(decider, existing)
+            if err:
+                raise HTTPException(status_code=403, detail=err)
+            if len(note) < 4:
+                raise HTTPException(status_code=400, detail="智能体审批必须写明理由（note 至少 4 个字符）")
+            if choice == "allow_always":
+                choice = "allow_once"  # agents may never create permanent allow rules
+            updated_input = None  # agents may not rewrite the tool input
+        elif principal is not None and not principal.is_admin:
+            # Human operators may decide approvals raised by nodes inside their ACL.
             allowed = bool(target_agent) and principal.can_access_agent(target_agent)
             if not allowed or not state.can_view_approval(principal, existing):
                 raise HTTPException(status_code=403, detail="Not allowed to decide this approval")
@@ -1794,12 +1957,22 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         options = (existing.get("payload") or {}).get("options") or []
         if choice == "allow_always" and options and "allow_always" not in options:
             choice = "allow_once"
-        note = (req.note or "").strip()[:500]
+        stored_note = note
         if choice == "allow_always":
-            note = ("[总是允许] " + note).strip()
-        updated = await state.db.run(state.db.decide_approval_sync, approval_id, status, principal.name, note)
+            stored_note = ("[总是允许] " + stored_note).strip()
+        if as_agent:
+            stored_note = ("[智能体审批] " + stored_note).strip()
+        decider_kind = "agent" if as_agent else "human"
+        updated = await state.db.run(
+            state.db.decide_approval_sync, approval_id, status, decider, stored_note, decider_kind
+        )
         if not updated:
             raise HTTPException(status_code=409, detail="Approval could not be updated")
+        tid = updated.get("thread_id")
+        if as_agent and tid in state.approval_grants:
+            grant = state.approval_grants[tid]
+            grant["used"] = int(grant.get("used") or 0) + 1
+            await state.db.run(state.db.save_approval_grant_sync, grant)
 
         state.notify_approval_waiters(approval_id)
         worker_meta = state.approval_worker_requests.pop(approval_id, None)
@@ -1815,29 +1988,87 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
                     "request_id": req_id,
                     "decision": status if legacy else choice,
                     "choice": choice,
-                    "decided_by": principal.name,
-                    "note": (req.note or "").strip()[:500],
-                    "updated_input": req.updated_input if isinstance(req.updated_input, dict) else None,
+                    "decided_by": decider,
+                    "decider_kind": decider_kind,
+                    "note": stored_note,
+                    "updated_input": updated_input if isinstance(updated_input, dict) else None,
                 },
             )
 
-        tid = updated.get("thread_id")
         target_thread = state.threads.get(tid) if tid else None
         await state.send_to_humans(
             {"type": "approval_updated", "approval": updated}, thread=target_thread, agent_scope=target_agent or None
         )
-        if target_thread and (existing.get("payload") or {}).get("kind") != "tool":
+        if target_thread and (as_agent or (existing.get("payload") or {}).get("kind") != "tool"):
             label = "已批准" if status == "approved" else "已拒绝"
-            note_suffix = f"（备注：{updated['decision_note']}）" if updated["decision_note"] else ""
-            await state.broadcast_message(
-                "system",
-                f"[审批{label} #{approval_id}] {principal.name} {label} {updated['action']}{note_suffix}",
-                [],
-                tid,
-                role="system",
-                thread=target_thread,
-            )
+            note_suffix = f"（理由：{note}）" if note else ""
+            who = f"🤖 {decider}（智能体）" if as_agent else decider
+            text = f"[审批{label} #{approval_id}] {who} {label} {updated['action']}：{updated['summary'][:200]}{note_suffix}"
+            if as_agent:
+                await state.system_note(target_thread, text, persist=True)
+                await state.broadcast_thread_update(target_thread)
+            else:
+                await state.broadcast_message("system", text, [], tid, role="system", thread=target_thread)
+        return updated
+
+    @app.post("/api/approvals/{approval_id}/decide")
+    async def decide_approval(
+        approval_id: str, req: DecideApprovalRequest, request: Request, principal: Principal = Depends(require_operator)
+    ):
+        # AI clients (agent-kind tokens, or anything calling through the MCP bridge — even with an admin
+        # token) are bound by the per-thread grant rules; only humans decide freely.
+        via_mcp = (request.headers.get("X-AgentLoom-Client") or "").lower() == "mcp"
+        as_agent = principal.is_agent or via_mcp
+        updated = await perform_decision(
+            approval_id, req.decision, req.note, req.updated_input, principal.name, principal, as_agent
+        )
         return {"ok": True, "approval": updated}
+
+    # ── Agent-to-agent approval grants (human-only switch per thread) ─────
+    @app.get("/api/threads/{thread_id}/agent-approvals")
+    async def get_agent_approval_grant(thread_id: str, principal: Principal = Depends(require_operator)):
+        get_visible_thread(thread_id, principal)
+        return {"thread_id": thread_id, "grant": state.grant_view(thread_id)}
+
+    @app.put("/api/threads/{thread_id}/agent-approvals")
+    async def put_agent_approval_grant(
+        thread_id: str, req: AgentApprovalGrantRequest, admin: Principal = Depends(require_admin)
+    ):
+        thread = get_visible_thread(thread_id, admin)
+        approvers = sorted({a.strip() for a in req.approvers if a and a.strip()})
+        if not approvers:
+            raise HTTPException(status_code=400, detail="approvers cannot be empty")
+        minutes = max(1, min(int(req.minutes or 0), 7 * 24 * 60))
+        max_decisions = max(1, min(int(req.max_decisions or 0), 1000))
+        grant = {
+            "thread_id": thread_id,
+            "approvers": approvers,
+            "expires_at": time.time() + minutes * 60,
+            "max_decisions": max_decisions,
+            "used": 0,
+            "created_by": admin.name,
+            "created_at": _utcnow(),
+        }
+        await state.db.run(state.db.save_approval_grant_sync, grant)
+        state.approval_grants[thread_id] = grant
+        await state.system_note(
+            thread,
+            f"[智能体互审已开启] {admin.name} 允许 {', '.join(approvers)} 在本线程互相审批非高危请求，"
+            f"有效期 {minutes} 分钟，最多 {max_decisions} 次；高危操作仍需人类审批。",
+            persist=True,
+        )
+        await state.broadcast_thread_update(thread)
+        return {"ok": True, "grant": state.grant_view(thread_id)}
+
+    @app.delete("/api/threads/{thread_id}/agent-approvals")
+    async def delete_agent_approval_grant(thread_id: str, admin: Principal = Depends(require_admin)):
+        thread = get_visible_thread(thread_id, admin)
+        removed = await state.db.run(state.db.delete_approval_grant_sync, thread_id)
+        state.approval_grants.pop(thread_id, None)
+        if removed:
+            await state.system_note(thread, f"[智能体互审已关闭] {admin.name} 收回了本线程的智能体审批权限。", persist=True)
+            await state.broadcast_thread_update(thread)
+        return {"ok": True, "removed": removed}
 
     # ── WebSocket Endpoint ────────────────────────────────────────────
     async def on_agent_frame(ws: WebSocket, agent_name: str, msg: dict) -> None:
@@ -1967,6 +2198,7 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
             await state.send_to_humans(
                 {"type": "approval_created", "approval": record}, thread=target_thread, agent_scope=agent_name
             )
+            await notify_agent_reviewers(record)
             if target_thread and payload_obj.get("kind") != "tool":
                 await state.broadcast_message(
                     "system",
@@ -1976,6 +2208,23 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
                     role="system",
                     thread=target_thread,
                 )
+            return
+
+        if msg_type == "approval_decide":
+            aid = (msg.get("approval_id") or "").strip()
+            try:
+                await perform_decision(aid, msg.get("decision") or "", msg.get("note") or "", None, agent_name, None, True)
+                ok, err = True, ""
+            except HTTPException as exc:
+                ok, err = False, str(exc.detail)
+            await ws.send_text(
+                json.dumps({"type": "approval_decide_result", "approval_id": aid, "ok": ok, "error": err}, ensure_ascii=False)
+            )
+            if not ok:
+                rec = await state.db.run(state.db.get_approval_sync, aid) if aid else None
+                t = state.threads.get((rec or {}).get("thread_id") or msg.get("thread_id") or "")
+                if t:
+                    await state.system_note(t, f"[智能体审批未生效] {agent_name} 对 #{aid} 的决定被拒绝：{err}", persist=True)
             return
 
         if msg_type == "approval_cancel":

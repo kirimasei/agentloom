@@ -27,11 +27,14 @@ import websockets
 
 from agentloom import __version__
 from agentloom.protocol import (
+    APPROVAL_DIRECTIVE_PATTERN,
     ARTIFACT_ID_PATTERN,
     ARTIFACT_UPLOAD_PATTERN,
+    extract_approval_directives,
     extract_artifact_upload_directives,
     extract_memory_directives,
     extract_mentions,
+    format_pending_approvals,
     sanitize_artifact_filename,
     strip_memory_directives,
     to_http_url,
@@ -381,6 +384,9 @@ class WorkerRunner:
                     fut = self._pending_approvals.get(msg.get("request_id") or "")
                     if fut and not fut.done():
                         fut.set_result(msg)
+                elif msg_type == "approval_decide_result":
+                    if not msg.get("ok"):
+                        log.warning(f"Approval decision for {msg.get('approval_id')} rejected: {msg.get('error')}")
                 elif msg_type == "run_cancel":
                     asyncio.create_task(self.cancel_thread(msg.get("thread_id") or ""))
                 elif msg_type == "settings_update":
@@ -620,6 +626,31 @@ class WorkerRunner:
             parts[idx] = ARTIFACT_UPLOAD_PATTERN.sub(_replace, parts[idx])
         return "".join(parts), receipts
 
+    async def _process_approval_directives(self, reply: str, thread_id: str) -> str:
+        """Forward [[APPROVE|REJECT: apr_id | why]] lines to the hub (it enforces the human grant rules)."""
+        items = extract_approval_directives(reply)
+        if not items:
+            return reply
+        receipts: dict[str, str] = {}
+        for decision, aid, note in items:
+            sent = await self.send_json(
+                {"type": "approval_decide", "approval_id": aid, "decision": decision, "note": note, "thread_id": thread_id}
+            )
+            label = "批准" if decision == "approved" else "拒绝"
+            receipts[aid] = (
+                f"🗳️ [审批决定已提交] #{aid} {label}" + (f"：{note}" if note else "")
+                if sent
+                else f"⚠️ [审批决定未送达] #{aid}（连接断开）"
+            )
+
+        def _replace(m: re.Match) -> str:
+            return receipts.get(m.group(2), m.group(0))
+
+        parts = re.split(r"(```[\s\S]*?```)", reply)
+        for idx in range(0, len(parts), 2):
+            parts[idx] = APPROVAL_DIRECTIVE_PATTERN.sub(_replace, parts[idx])
+        return "".join(parts)
+
     async def _process_memory_directives(self, reply: str, thread_id: str) -> str:
         items = extract_memory_directives(reply)
         if not items:
@@ -672,6 +703,10 @@ class WorkerRunner:
                 f"- ({m.get('scope')}) {m.get('title')}: {str(m.get('content') or '')[:1000]}" for m in memories[:40]
             ) + "\n"
 
+        approvals_block = format_pending_approvals(msg.get("pending_approvals") or [])
+        if approvals_block:
+            approvals_block = "\n" + approvals_block + "\n"
+
         artifacts_block = ""
         if downloaded_artifacts:
             artifacts_block = "\n[Downloaded Thread Artifacts]\n" + "\n".join(
@@ -684,7 +719,8 @@ class WorkerRunner:
             f"[Recent History]\n{history_block}\n"
             f"{memory_block}"
             f"\n[Current Message from {sender}]\n{content}\n"
-            f"{artifacts_block}\n"
+            f"{artifacts_block}"
+            f"{approvals_block}\n"
             f"[Rules]\n"
             f"1. Execute requested checks/tasks directly and report verified results.\n"
             f"2. Only @mention another node when handoff is required; never @mention yourself (@{self.name}).\n"
@@ -790,6 +826,7 @@ class WorkerRunner:
         try:
             reply, receipts = await self._process_upload_directives(reply, thread_id)
             reply = await self._process_memory_directives(reply, thread_id)
+            reply = await self._process_approval_directives(reply, thread_id)
         except Exception as exc:
             log.warning(f"post-processing failed: {exc}")
         reply = re.sub(r"\n{3,}", "\n\n", reply.strip()) or "(无输出)"
