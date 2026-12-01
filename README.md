@@ -16,6 +16,27 @@
 - **开箱支持多种 Agent 后端**：内置 `hermes`、`openai`（任意 OpenAI Chat Completions 接口）、`qwenpaw`（AgentScope SSE）、`cli`（桥接 `claude` / `codex` / `opencode` 或自定义命令）与 `echo` 适配器。
 - **多人协作 RBAC 与节点 ACL**：支持 `admin` / `operator` / `worker` 三级凭证与节点白名单隔离。在 Web 控制台点一下即可签发受限 `operator` Token 并生成 MCP 配置 JSON，安全拉协作者或朋友加入指定节点。
 
+## v0.4：像用 Claude Code 一样协作
+
+- **Claude Code 长会话适配器**（`--adapter claude`）：每个对话对应一个常驻的 Claude Code 会话（官方 SDK 的 stream-json 控制协议），跨消息、跨 Worker 重启自动 `--resume`；空闲进程自动回收，可限制同时存活数量。
+- **每个对话独立设置**：模型、推理强度（low → max）、权限模式（每次询问 / 自动批准编辑 / 全部放行 / 只做计划 / 自动模式 / 不询问）、工作目录、附加系统提示、项目。模型与权限即时切换，其余项在下一条消息时原地重启会话生效。
+- **实时过程**：流式文字、可折叠的思考过程、工具卡片（命令、diff、读写文件、待办清单），回复下方附模型、耗时、费用和完整工具时间线。
+- **审批卡片**：允许一次 / 总是允许（精确到命令或文件）/ 拒绝；可随时「停止」或按 Esc 中断，已产生的输出会保留。
+- **安全护栏**（在所有模式下都生效，包括「全部放行」）：凭证文件（`~/.secrets`、SSH 私钥、`.credentials.json` 等）一律拦截；出口代理包装脚本只读；改代理/防火墙/systemd 配置、重启服务、强推、`curl | sh`、大范围 `rm -rf` 等高风险操作必须人工确认。可用 `--policy-file` 扩展。
+- **放宽限制**：默认不限对话轮数、不限每小时回复数、不截断回复（超过 20 万字符自动转为附件）；单文件默认上限 4 GB；只保留「Agent 之间连续自动转交 40 次后暂停」的防死循环保护（人发一条消息即重置）。
+- **文件传输重做**：分块上传（可穿过 Cloudflare 100 MB 请求体限制、断点续传）、Range 断点下载、SHA-256 校验；目录自动打包为 zip（跳过敏感文件）；网页端支持拖拽 / 粘贴 / 多文件、进度条、图片/文本/音视频预览、删除。
+- **共享长期记忆**：global / project:名称 / agent:节点 三种范围，新任务自动注入相关记忆；Agent 可在回复里写 `[[MEMORY: scope | 标题]] … [[/MEMORY]]` 自动记录；网页、CLI（`agentloom memory`）与 MCP 工具均可检索和管理。
+- **其他**：历史消息全文搜索、删除对话、长对话按需从 SQLite 分页加载、额度（5 小时 / 7 天）显示、桌面通知、MCP 新增记忆/搜索/对话设置/中断工具。
+
+### 启动 Claude Code Worker
+
+```bash
+agentloom worker --name my-claude --server wss://hub.example.com/ws --token-file ~/.secrets/worker.token \
+  --adapter claude --workdir ~/projects --model opus --effort high --permission-mode manual
+```
+
+常用参数：`--claude-bin`（Claude Code 可执行文件或你的出口包装脚本）、`--max-live-sessions`、`--session-idle-close`、`--idle-timeout` / `--max-duration`（0 = 不限）、`--add-dir`、`--policy-file`、`--approval-timeout`。
+
 ## 架构概览
 
 ```mermaid

@@ -18,12 +18,13 @@ import contextlib
 import json
 import logging
 import os
-import signal
 import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
+
+from agentloom.procutil import resolve_argv, signal_tree, spawn_kwargs
 
 log = logging.getLogger("agentloom.worker.claude")
 
@@ -226,7 +227,7 @@ class ClaudeSession:
         return "\n".join(list(self._stderr)[-lines:])
 
     async def start(self, init_timeout: float = 120.0) -> None:
-        argv = self.spec.build_argv()
+        argv = resolve_argv(self.spec.build_argv())
         cwd = os.path.expanduser(self.spec.cwd or "~")
         os.makedirs(cwd, exist_ok=True)
         env = os.environ.copy()
@@ -243,7 +244,7 @@ class ClaudeSession:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 limit=STREAM_LIMIT,
-                start_new_session=True,
+                **spawn_kwargs(),
             )
         except FileNotFoundError as exc:
             raise ClaudeSessionError(f"找不到 Claude Code 可执行文件：{self.spec.claude_bin}") from exc
@@ -286,11 +287,11 @@ class ClaudeSession:
         try:
             await asyncio.wait_for(proc.wait(), timeout=grace)
         except asyncio.TimeoutError:
-            await self._signal_group(signal.SIGTERM)
+            await signal_tree(proc)
             try:
                 await asyncio.wait_for(proc.wait(), timeout=5)
             except asyncio.TimeoutError:
-                await self._signal_group(signal.SIGKILL)
+                await signal_tree(proc, hard=True)
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(proc.wait(), timeout=5)
         for task in list(self._handler_tasks.values()):
@@ -302,20 +303,12 @@ class ClaudeSession:
 
     async def kill(self) -> None:
         self._closing = True
-        await self._signal_group(signal.SIGKILL)
+        if self.proc:
+            await signal_tree(self.proc, hard=True)
         if self.proc:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(self.proc.wait(), timeout=5)
         self._fail_pending("Claude Code 进程已被终止")
-
-    async def _signal_group(self, sig: int) -> None:
-        if not self.proc or self.proc.returncode is not None:
-            return
-        try:
-            os.killpg(os.getpgid(self.proc.pid), sig)
-        except (ProcessLookupError, PermissionError, OSError):
-            with contextlib.suppress(Exception):
-                self.proc.send_signal(sig)
 
     def _fail_pending(self, reason: str) -> None:
         for fut in list(self._pending.values()):

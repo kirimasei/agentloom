@@ -10,10 +10,10 @@ import contextlib
 import logging
 import os
 import shlex
-import signal
 import time
 from typing import Optional
 
+from agentloom.procutil import resolve_argv, spawn_kwargs, stop_tree
 from agentloom.worker.adapters import BaseAdapter, StreamCallback
 
 log = logging.getLogger("agentloom.worker.cli")
@@ -71,11 +71,11 @@ class CLIExecAdapter(BaseAdapter):
         proc: Optional[asyncio.subprocess.Process] = None
         try:
             proc = await asyncio.create_subprocess_exec(
-                *argv,
+                *resolve_argv(argv),
                 stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
+                **spawn_kwargs(),
             )
             self._procs[thread_id] = proc
             if proc.stdin and stdin_bytes is not None:
@@ -138,16 +138,4 @@ class CLIExecAdapter(BaseAdapter):
 
 
 async def _kill_group(proc: asyncio.subprocess.Process) -> None:
-    if proc.returncode is not None:
-        return
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(os.getpgid(proc.pid), sig)
-        except (ProcessLookupError, PermissionError, OSError):
-            with contextlib.suppress(Exception):
-                proc.send_signal(sig)
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=5)
-            return
-        except asyncio.TimeoutError:
-            continue
+    await stop_tree(proc)
