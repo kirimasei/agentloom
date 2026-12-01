@@ -165,18 +165,25 @@ async def test_claude_worker_approvals_settings_interrupt(tmp_path):
             m2 = await wait_for(tool_reply)
             assert m2["content"] == "tool ok"
             assert any(it.get("type") == "tool" and it.get("ok") for it in m2["meta"]["timeline"])
-            assert "Bash(x *)" in json.load(open(tmp_path / "state" / "threads.json"))[tid]["rules"]
+            state = json.load(open(tmp_path / "state" / "threads.json"))[tid]
+            assert "Bash(x *)" in state["rules"]
+            assert ["Bash", "cmd", "ls -la"] in state["host_rules"]
+
+            # 2b. the exact same command is now approved by the host without asking
+            await c.post(f"{hub.base}/api/send", headers=H, json={"sender": "me", "role": "human", "content": "@cc TOOL:ls -la", "thread_id": tid})
+            m2b = await wait_for(lambda: _nth(c, hub.base, tid, "cc", 3))
+            assert m2b["content"] == "tool ok" and not await pending()
 
             # 3. deny
             await c.post(f"{hub.base}/api/send", headers=H, json={"sender": "me", "role": "human", "content": "@cc TOOL:rm x", "thread_id": tid})
             apr = (await wait_for(pending))[0]
             await c.post(f"{hub.base}/api/approvals/{apr['id']}/decide", headers=H, json={"decision": "deny", "note": "no"})
-            m3 = await wait_for(lambda: _nth(c, hub.base, tid, "cc", 3))
+            m3 = await wait_for(lambda: _nth(c, hub.base, tid, "cc", 4))
             assert m3["content"] == "tool blocked"
 
             # 4. policy hard deny never reaches the humans
             await c.post(f"{hub.base}/api/send", headers=H, json={"sender": "me", "role": "human", "content": "@cc READ:~/.secrets/token.txt", "thread_id": tid})
-            m4 = await wait_for(lambda: _nth(c, hub.base, tid, "cc", 4))
+            m4 = await wait_for(lambda: _nth(c, hub.base, tid, "cc", 5))
             assert m4["content"] == "read blocked"
             assert not await pending()
 
@@ -186,10 +193,10 @@ async def test_claude_worker_approvals_settings_interrupt(tmp_path):
             got = (await c.get(f"{hub.base}/api/threads/{tid}/settings", headers=H)).json()
             assert got["settings"]["cc"]["model"] == "opus" and "cc" in got["agent_caps"]
             await c.post(f"{hub.base}/api/send", headers=H, json={"sender": "me", "role": "human", "content": "@cc TOOL:whoami", "thread_id": tid})
-            m5 = await wait_for(lambda: _nth(c, hub.base, tid, "cc", 5))
+            m5 = await wait_for(lambda: _nth(c, hub.base, tid, "cc", 6))
             assert m5["content"] == "tool ok"
             await c.post(f"{hub.base}/api/send", headers=H, json={"sender": "me", "role": "human", "content": "@cc which model", "thread_id": tid})
-            m6 = await wait_for(lambda: _nth(c, hub.base, tid, "cc", 6))
+            m6 = await wait_for(lambda: _nth(c, hub.base, tid, "cc", 7))
             assert m6["content"].startswith("echo[opus|default]")
 
             # 6. interrupt a long run
@@ -202,7 +209,7 @@ async def test_claude_worker_approvals_settings_interrupt(tmp_path):
             await wait_for(working)
             r = await c.post(f"{hub.base}/api/threads/{tid}/interrupt", headers=H, json={})
             assert r.json()["agents"] == ["cc"]
-            m7 = await wait_for(lambda: _nth(c, hub.base, tid, "cc", 7))
+            m7 = await wait_for(lambda: _nth(c, hub.base, tid, "cc", 8))
             assert m7["content"].endswith("[已中断]") and m7["content"].startswith("0 1")
             assert m7["meta"]["interrupted"] is True
 
@@ -211,7 +218,7 @@ async def test_claude_worker_approvals_settings_interrupt(tmp_path):
             await c.post(f"{hub.base}/api/threads/{tid}/reset_session", headers=H, json={"agent": "cc"})
             await asyncio.sleep(0.5)
             await c.post(f"{hub.base}/api/send", headers=H, json={"sender": "me", "role": "human", "content": "@cc fresh", "thread_id": tid})
-            m8 = await wait_for(lambda: _nth(c, hub.base, tid, "cc", 8))
+            m8 = await wait_for(lambda: _nth(c, hub.base, tid, "cc", 9))
             assert m8["meta"]["session_id"] != old_sid
         await adapter.close()
 

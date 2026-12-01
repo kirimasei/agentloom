@@ -82,6 +82,19 @@ def rules_from_suggestions(suggestions: list) -> tuple[list[str], list[str]]:
     return rules, dirs
 
 
+def host_rule_key(tool: str, data: dict) -> list:
+    """What an "always allow" decision remembers: exact command / exact path / whole tool."""
+    data = data if isinstance(data, dict) else {}
+    if tool in ("Bash", "PowerShell"):
+        return [tool, "cmd", str(data.get("command") or "").strip()]
+    for key in ("file_path", "notebook_path", "path"):
+        if data.get(key):
+            return [tool, "path", os.path.abspath(os.path.expanduser(str(data[key])))]
+    if data.get("url"):
+        return [tool, "url", str(data["url"])]
+    return [tool, "tool", ""]
+
+
 class ClaudeCodeAdapter(BaseAdapter):
     adapter_name = "claude-code"
     keeps_session = True
@@ -369,6 +382,11 @@ class ClaudeCodeAdapter(BaseAdapter):
         mode = self.modes.get(thread_id) or self.default_mode
         if not forced_reason and mode == "yolo":
             return {"behavior": "allow", "updatedInput": tool_input}
+        st = self.state.setdefault(thread_id, {})
+        key = host_rule_key(tool, tool_input)
+        remembered = st.get("host_rules") or []
+        if not forced_reason and (key in remembered or [tool, "tool", ""] in remembered):
+            return {"behavior": "allow", "updatedInput": tool_input}
         suggestions = req.get("permission_suggestions") or []
         options = ["allow_once", "deny"] if forced_reason else ["allow_once", "allow_always", "deny"]
         payload = {
@@ -396,11 +414,10 @@ class ClaudeCodeAdapter(BaseAdapter):
             return {"behavior": "allow", "updatedInput": updated}
         if choice == "allow_always" and not forced_reason:
             rules, dirs = rules_from_suggestions(suggestions)
-            if not rules and not dirs:
-                rules = [tool]
-            st = self.state.setdefault(thread_id, {})
             st["rules"] = list(dict.fromkeys((st.get("rules") or []) + rules))
             st["add_dirs"] = list(dict.fromkeys((st.get("add_dirs") or []) + dirs))
+            if key not in remembered:
+                st["host_rules"] = remembered + [key]
             self._save_state()
             perms = [{**s, "destination": "session"} for s in suggestions if isinstance(s, dict)]
             resp: dict = {"behavior": "allow", "updatedInput": updated}
@@ -594,4 +611,5 @@ class ClaudeCodeAdapter(BaseAdapter):
             "live": bool(sess and sess.alive),
             "cwd": st.get("cwd", ""),
             "rules": st.get("rules") or [],
+            "host_rules": st.get("host_rules") or [],
         }
