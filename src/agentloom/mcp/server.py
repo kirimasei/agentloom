@@ -12,6 +12,7 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Optional
 
@@ -97,8 +98,8 @@ TOOLS = [
                 },
                 "timeout": {
                     "type": "integer",
-                    "description": "Reply wait timeout in seconds (10-600, default 180).",
-                    "default": 180,
+                    "description": "Reply wait timeout in seconds (10-3600, default 600).",
+                    "default": 600,
                 },
             },
             "required": ["content"],
@@ -118,9 +119,11 @@ TOOLS = [
                 "thread_id": {"type": "string", "description": "Target thread ID"},
                 "limit": {
                     "type": "integer",
-                    "description": "Maximum number of recent messages to fetch (default 50).",
+                    "description": "Maximum number of recent messages to fetch (default 50, max 1000).",
                     "default": 50,
                 },
+                "since_index": {"type": "integer", "description": "Only messages from this 0-based index on."},
+                "include_meta": {"type": "boolean", "description": "Include run metadata (tool timeline, usage).", "default": False},
             },
             "required": ["thread_id"],
         },
@@ -143,12 +146,12 @@ TOOLS = [
     },
     {
         "name": "agentloom_upload_artifact",
-        "description": "Upload a local file or text log/config artifact to the Hub (optionally attached to a thread).",
+        "description": "Upload a local file, a whole directory (zipped automatically) or text to the Hub, optionally attached to a thread. Any size; chunked and resumable.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Artifact filename (defaults to basename of file_path)"},
-                "file_path": {"type": "string", "description": "Path to a local file to upload"},
+                "file_path": {"type": "string", "description": "Path to a local file or directory to upload"},
                 "content_text": {"type": "string", "description": "UTF-8 text content if file_path is omitted"},
                 "thread_id": {"type": "string", "description": "Optional thread ID to attach this artifact to"},
                 "content_type": {"type": "string", "description": "Optional MIME type"},
@@ -158,7 +161,7 @@ TOOLS = [
     },
     {
         "name": "agentloom_download_artifact",
-        "description": "Download an artifact from the Hub to a local path or return UTF-8 text if small.",
+        "description": "Download an artifact from the Hub to a local path (resumable, SHA-256 verified) or return its UTF-8 text if small.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -182,6 +185,67 @@ TOOLS = [
                 "timeout": {"type": "integer", "default": 180},
             },
             "required": ["action", "summary"],
+        },
+    },
+    {
+        "name": "agentloom_memory_search",
+        "description": "Search the shared long-term memory (facts, decisions, preferences saved by humans and agents).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Full-text query (empty = most recent)"},
+                "scope": {"type": "string", "description": "Optional comma-separated scopes: global, project:<name>, agent:<name>"},
+                "limit": {"type": "integer", "default": 30},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "agentloom_memory_save",
+        "description": "Save a durable fact/decision/preference to shared long-term memory so future sessions and other agents know it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "content": {"type": "string", "description": "The fact to remember"},
+                "title": {"type": "string", "description": "Short title"},
+                "scope": {"type": "string", "description": "global | project:<name> | agent:<name>", "default": "global"},
+            },
+            "required": ["content"],
+        },
+    },
+    {
+        "name": "agentloom_search_messages",
+        "description": "Full-text search across all collaboration threads visible to this token.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "default": 20}},
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "agentloom_thread_settings",
+        "description": "Set per-thread settings for a worker node: model, effort (low|medium|high|xhigh|max), permission_mode (manual|acceptEdits|yolo|plan|auto|dontAsk), cwd, project. Empty agent = thread-wide (project).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "thread_id": {"type": "string"},
+                "agent": {"type": "string", "description": "Worker node name ('' for thread-wide)"},
+                "model": {"type": "string"},
+                "effort": {"type": "string"},
+                "permission_mode": {"type": "string"},
+                "cwd": {"type": "string"},
+                "project": {"type": "string"},
+            },
+            "required": ["thread_id"],
+        },
+    },
+    {
+        "name": "agentloom_interrupt",
+        "description": "Stop the task a worker node is currently running in a thread.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"thread_id": {"type": "string"}, "agent": {"type": "string", "description": "Optional node name"}},
+            "required": ["thread_id"],
         },
     },
 ]
@@ -251,17 +315,24 @@ class AgentLoomMCPClient:
 
         if name == "agentloom_get_thread":
             tid = (args.get("thread_id") or "").strip()
-            limit = int(args.get("limit", 50))
+            limit = max(1, min(int(args.get("limit", 50)), 1000))
             if not tid:
                 return {"error": "thread_id is required"}
-            return self.api_request("GET", f"/api/threads/{tid}?limit={limit}", timeout=15)
+            qs = f"limit={limit}"
+            if args.get("since_index") is not None:
+                qs = f"since_index={int(args['since_index'])}"
+            res = self.api_request("GET", f"/api/threads/{tid}?{qs}", timeout=30)
+            if isinstance(res, dict) and not args.get("include_meta"):
+                for m in res.get("messages") or []:
+                    m.pop("meta", None)
+            return res
 
         if name == "agentloom_send":
             content = (args.get("content") or "").strip()
             if not content:
                 return {"error": "content is required"}
             wait_for_reply = bool(args.get("wait_for_reply", True))
-            timeout = max(10, min(int(args.get("timeout", 180)), 600))
+            timeout = max(10, min(int(args.get("timeout", 600)), 3600))
             thread_id = args.get("thread_id") or None
 
             send_res = self.api_request(
@@ -294,6 +365,8 @@ class AgentLoomMCPClient:
                 t_data = self.api_request("GET", f"/api/threads/{tid}?since_index={sent_idx}", timeout=15)
                 if isinstance(t_data, dict) and "messages" in t_data:
                     new_replies = [m for m in t_data["messages"] if m.get("sender") in delivered]
+                    for m in new_replies:
+                        m.pop("meta", None)
                     if new_replies:
                         out = {
                             "ok": True,
@@ -324,79 +397,58 @@ class AgentLoomMCPClient:
             return self.api_request("POST", f"/api/agents/{agent}/control", body={"action": action}, timeout=20)
 
         if name == "agentloom_upload_artifact":
+            from agentloom.transfer import TransferError, upload_file_sync
+
             file_path = (args.get("file_path") or "").strip()
             content_text = args.get("content_text")
             filename = (args.get("filename") or "").strip()
             thread_id = (args.get("thread_id") or "").strip() or None
             content_type = (args.get("content_type") or "").strip()
-
-            payload: dict = {"thread_id": thread_id}
             if file_path:
-                if not os.path.isfile(file_path):
-                    return {"error": f"Local file not found: {file_path}"}
-                with open(file_path, "rb") as f:
-                    raw = f.read()
-                filename = filename or os.path.basename(file_path)
-                guessed, _ = mimetypes.guess_type(filename)
-                payload["filename"] = filename
-                payload["content_base64"] = base64.b64encode(raw).decode("ascii")
-                payload["content_type"] = content_type or guessed or "application/octet-stream"
-            elif content_text is not None:
-                payload["filename"] = filename or "snippet.txt"
-                payload["content_text"] = str(content_text)
-                payload["content_type"] = content_type or "text/plain; charset=utf-8"
-            else:
-                return {"error": "Either file_path or content_text is required"}
-
-            return self.api_request("POST", "/api/artifacts", body=payload, timeout=60)
+                if not os.path.exists(os.path.expanduser(file_path)):
+                    return {"error": f"Local path not found: {file_path}"}
+                try:
+                    art = upload_file_sync(
+                        self.base_url, self.token, file_path, filename=filename or None,
+                        thread_id=thread_id, content_type=content_type or None,
+                    )
+                except TransferError as exc:
+                    return {"error": f"Upload failed: {exc}"}
+                return {"ok": True, "artifact": art}
+            if content_text is not None:
+                payload = {
+                    "thread_id": thread_id,
+                    "filename": filename or "snippet.txt",
+                    "content_text": str(content_text),
+                    "content_type": content_type or "text/plain; charset=utf-8",
+                }
+                return self.api_request("POST", "/api/artifacts", body=payload, timeout=120)
+            return {"error": "Either file_path or content_text is required"}
 
         if name == "agentloom_download_artifact":
+            from agentloom.transfer import TransferError, download_artifact_sync
+
             artifact_id = (args.get("artifact_id") or "").strip()
             save_path = (args.get("save_path") or "").strip()
             if not artifact_id:
                 return {"error": "artifact_id is required"}
+            if save_path:
+                try:
+                    return {"ok": True, "artifact_id": artifact_id, **download_artifact_sync(self.base_url, self.token, artifact_id, save_path)}
+                except (TransferError, OSError, urllib.error.URLError) as exc:
+                    return {"error": f"Download failed: {exc}"}
             meta = self.api_request("GET", f"/api/artifacts/{artifact_id}", timeout=15)
             if "error" in meta:
                 return meta
-            raw_bytes, err = self._raw_request("GET", f"/api/artifacts/{artifact_id}/download", timeout=60)
+            if int(meta.get("size_bytes") or 0) > 262144:
+                return {**meta, "note": "Large artifact; pass save_path to write it to disk."}
+            raw_bytes, err = self._raw_request("GET", f"/api/artifacts/{artifact_id}/download", timeout=120)
             if err is not None or raw_bytes is None:
                 return {"error": err or "Download failed"}
-            sha = hashlib.sha256(raw_bytes).hexdigest()
-            if save_path:
-                parent = os.path.dirname(os.path.abspath(save_path))
-                if parent:
-                    os.makedirs(parent, exist_ok=True)
-                with open(save_path, "wb") as f:
-                    f.write(raw_bytes)
-                return {
-                    "ok": True,
-                    "artifact_id": artifact_id,
-                    "filename": meta.get("filename"),
-                    "save_path": os.path.abspath(save_path),
-                    "size_bytes": len(raw_bytes),
-                    "sha256": sha,
-                    "sha256_match": sha == meta.get("sha256"),
-                }
-            if len(raw_bytes) <= 32768:
-                try:
-                    return {
-                        "ok": True,
-                        "artifact_id": artifact_id,
-                        "filename": meta.get("filename"),
-                        "size_bytes": len(raw_bytes),
-                        "sha256": sha,
-                        "text": raw_bytes.decode("utf-8"),
-                    }
-                except UnicodeDecodeError:
-                    pass
-            return {
-                "ok": True,
-                "artifact_id": artifact_id,
-                "filename": meta.get("filename"),
-                "size_bytes": len(raw_bytes),
-                "sha256": sha,
-                "note": "Binary or large artifact; pass save_path to write bytes to disk.",
-            }
+            try:
+                return {**meta, "ok": True, "text": raw_bytes.decode("utf-8")}
+            except UnicodeDecodeError:
+                return {**meta, "note": "Binary artifact; pass save_path to write bytes to disk."}
 
         if name == "agentloom_request_approval":
             action = (args.get("action") or "").strip()
@@ -437,6 +489,44 @@ class AgentLoomMCPClient:
                 "approval": approval,
                 "note": f"Approval {apr_id} still pending after {timeout}s.",
             }
+
+        if name == "agentloom_memory_search":
+            params = {"q": (args.get("query") or "").strip(), "limit": int(args.get("limit") or 30)}
+            if args.get("scope"):
+                params["scope"] = str(args["scope"])
+            return self.api_request("GET", "/api/memories?" + urllib.parse.urlencode(params), timeout=20)
+
+        if name == "agentloom_memory_save":
+            content = (args.get("content") or "").strip()
+            if not content:
+                return {"error": "content is required"}
+            return self.api_request(
+                "POST",
+                "/api/memories",
+                body={"content": content, "title": args.get("title") or "", "scope": args.get("scope") or "global"},
+                timeout=20,
+            )
+
+        if name == "agentloom_search_messages":
+            q = (args.get("query") or "").strip()
+            return self.api_request(
+                "GET", "/api/search?" + urllib.parse.urlencode({"q": q, "limit": int(args.get("limit") or 20)}), timeout=20
+            )
+
+        if name == "agentloom_thread_settings":
+            tid = (args.get("thread_id") or "").strip()
+            if not tid:
+                return {"error": "thread_id is required"}
+            settings = {k: args[k] for k in ("model", "effort", "permission_mode", "cwd", "project") if k in args}
+            return self.api_request(
+                "PUT", f"/api/threads/{tid}/settings", body={"agent": args.get("agent") or "", "settings": settings}, timeout=20
+            )
+
+        if name == "agentloom_interrupt":
+            tid = (args.get("thread_id") or "").strip()
+            if not tid:
+                return {"error": "thread_id is required"}
+            return self.api_request("POST", f"/api/threads/{tid}/interrupt", body={"agent": args.get("agent") or None}, timeout=20)
 
         return {"error": f"Unknown tool: {name}"}
 

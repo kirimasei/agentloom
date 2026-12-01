@@ -183,13 +183,14 @@ class ClaudeCodeAdapter(BaseAdapter):
             "effort": (s.get("effort") or self.default_effort or "").strip(),
             "mode": mode,
             "cwd": os.path.abspath(os.path.expanduser(cwd)),
+            "system_prompt": (s.get("system_prompt") or "").strip(),
         }
 
     @staticmethod
     def _claude_mode(mode: str) -> str:
         return "manual" if mode == "yolo" else mode
 
-    def _system_prompt(self) -> str:
+    def _system_prompt(self, extra: str = "") -> str:
         name = self.node_name or "claude"
         lines = [
             f"You are running inside AgentLoom as worker node '{name}', collaborating with humans and other AI agents in shared threads.",
@@ -206,6 +207,8 @@ class ClaudeCodeAdapter(BaseAdapter):
         ]
         if self.extra_system_prompt:
             lines.append(self.extra_system_prompt)
+        if extra:
+            lines.append("Additional instructions for this thread:\n" + extra)
         return "\n".join(lines)
 
     # ── session management ────────────────────────────────────────────
@@ -271,9 +274,11 @@ class ClaudeCodeAdapter(BaseAdapter):
         sess = self.sessions.get(thread_id)
         claude_mode = self._claude_mode(eff["mode"])
         if sess and sess.alive:
-            needs_restart = (sess.spec.effort or "") != eff["effort"] or os.path.realpath(
-                os.path.expanduser(sess.spec.cwd)
-            ) != os.path.realpath(eff["cwd"])
+            needs_restart = (
+                (sess.spec.effort or "") != eff["effort"]
+                or os.path.realpath(os.path.expanduser(sess.spec.cwd)) != os.path.realpath(eff["cwd"])
+                or sess.spec.append_system_prompt != self._system_prompt(eff["system_prompt"])
+            )
             if not needs_restart:
                 try:
                     if (sess.spec.model or "") != eff["model"] and eff["model"]:
@@ -300,7 +305,7 @@ class ClaudeCodeAdapter(BaseAdapter):
             new_session_id="" if resume_id else str(uuid.uuid4()),
             add_dirs=list(dict.fromkeys(self.add_dirs + list(st.get("add_dirs") or []))),
             allowed_tools=list(dict.fromkeys(st.get("rules") or [])),
-            append_system_prompt=self._system_prompt(),
+            append_system_prompt=self._system_prompt(eff["system_prompt"]),
             extra_args=self.extra_args,
         )
         sess = self._new_session(thread_id, spec)
@@ -551,9 +556,11 @@ class ClaudeCodeAdapter(BaseAdapter):
                 await sess.set_permission_mode(self._claude_mode(eff["mode"]))
         except Exception as exc:
             log.warning(f"live settings update failed: {exc}")
-        needs_restart = (sess.spec.effort or "") != eff["effort"] or os.path.realpath(
-            os.path.expanduser(sess.spec.cwd)
-        ) != os.path.realpath(eff["cwd"])
+        needs_restart = (
+            (sess.spec.effort or "") != eff["effort"]
+            or os.path.realpath(os.path.expanduser(sess.spec.cwd)) != os.path.realpath(eff["cwd"])
+            or sess.spec.append_system_prompt != self._system_prompt(eff["system_prompt"])
+        )
         if needs_restart and not sess.busy:
             self.sessions.pop(thread_id, None)
             with contextlib.suppress(Exception):

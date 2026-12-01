@@ -312,6 +312,7 @@ class SendRequest(BaseModel):
     mentions: Optional[list[str]] = None
     wait_for_reply: bool = False
     timeout: int = 120
+    settings: Optional[dict] = None
 
 
 class RenameThreadRequest(BaseModel):
@@ -565,6 +566,23 @@ class HubState:
         out.update(per_thread.get(agent) or {})
         return out
 
+    async def update_thread_settings(self, thread: Thread, agent: str, raw: dict, replace: bool = False) -> dict:
+        incoming = clean_settings(raw)
+        per_thread = self.thread_settings.setdefault(thread.id, {})
+        current = {} if replace else dict(per_thread.get(agent) or {})
+        for key in SETTINGS_KEYS:
+            if key in (raw or {}):
+                if key in incoming:
+                    current[key] = incoming[key]
+                else:
+                    current.pop(key, None)
+        per_thread[agent] = current
+        await self.db.run(self.db.put_thread_settings_sync, thread.id, agent, current)
+        await self.send_to_humans(
+            {"type": "thread_settings", "thread_id": thread.id, "agent": agent, "settings": current}, thread=thread
+        )
+        return current
+
     async def memories_for(self, agent: str, thread_id: str, project: str = "") -> list[dict]:
         if self.cfg.inject_memories <= 0:
             return []
@@ -801,6 +819,15 @@ class HubState:
 
         if resolved_role in ("human", "mcp"):
             thread.agent_hops = 0
+        initial = msg.get("settings")
+        if isinstance(initial, dict):
+            for agent_key, agent_settings in list(initial.items())[:20]:
+                agent_key = str(agent_key or "").strip()
+                if not isinstance(agent_settings, dict):
+                    continue
+                if agent_key and principal and not principal.can_access_agent(agent_key):
+                    continue
+                await self.update_thread_settings(thread, agent_key, agent_settings)
         msg_obj = thread.add_message(sender, content, allowed_mentions, role=resolved_role)
         await self.save_thread_and_message(thread, msg_obj)
         message_index = thread.message_count
@@ -1248,20 +1275,7 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         agent = (req.agent or "").strip()
         if agent and not principal.can_access_agent(agent):
             raise HTTPException(status_code=403, detail=f"Node '{agent}' outside token ACL scope")
-        incoming = clean_settings(req.settings)
-        per_thread = state.thread_settings.setdefault(t.id, {})
-        current = {} if req.replace else dict(per_thread.get(agent) or {})
-        for key in SETTINGS_KEYS:
-            if key in (req.settings or {}):
-                if key in incoming:
-                    current[key] = incoming[key]
-                else:
-                    current.pop(key, None)
-        per_thread[agent] = current
-        await state.db.run(state.db.put_thread_settings_sync, t.id, agent, current)
-        await state.send_to_humans(
-            {"type": "thread_settings", "thread_id": t.id, "agent": agent, "settings": current}, thread=t
-        )
+        current = await state.update_thread_settings(t, agent, req.settings or {}, replace=req.replace)
         targets = [agent] if agent else [a for a in state.agents if a in t.participants]
         for name in targets:
             if state.is_agent_online(name):
@@ -1322,7 +1336,7 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         sanitized_role = req.role if req.role in ("mcp", "human") else "mcp"
         result = await state.handle_message(
             req.sender,
-            {"content": req.content, "thread_id": req.thread_id, "mentions": req.mentions or []},
+            {"content": req.content, "thread_id": req.thread_id, "mentions": req.mentions or [], "settings": req.settings},
             sender_role=sanitized_role,
             principal=principal,
         )

@@ -100,24 +100,51 @@ assert.deepEqual(
   'mentionsOf should fall back to content parsing filtered by known agents'
 );
 
-const artHtml = sandbox.renderArtifactBarHtml([
-  { id: 'art_1', filename: '<script>x</script>.log', size_bytes: 2048, sha256: 'abc' },
-]);
-assert.ok(!artHtml.includes('<script>x'), 'Artifact filename must be escaped');
-assert.ok(artHtml.includes('2.0 KB'), 'Artifact size formatting should work');
+assert.equal(vm.runInContext('fmt(2048)', sandbox), '2.0 KB', 'Size formatting should work');
 
-const aprHtml = sandbox.renderApprovalCardsHtml(
-  [{ id: 'apr_1', action: 'rm -rf', requester: 'alice', target_agent: 'node-1', summary: '<img src=x>', status: 'pending' }],
-  true
-);
-assert.ok(!aprHtml.includes('<img'), 'Approval summary must be escaped');
-assert.ok(aprHtml.includes('批准执行'), 'Admin view should include approve button');
+// 4. Approval cards: escaping + decision buttons depend on the principal's ACL
+vm.runInContext("princ = { can_control: true, allowed_agents: ['*'] }", sandbox);
+const toolApr = {
+  id: 'apr_1', action: 'tool:Bash', requester: 'node-1', target_agent: 'node-1', status: 'pending',
+  summary: 'Bash', payload: { kind: 'tool', tool_name: 'Bash', input: { command: 'echo <img src=x onerror=alert(1)>' },
+  options: ['allow_once', 'allow_always', 'deny'], reason: '<b>why</b>' },
+};
+const aprHtml = sandbox.aprCard(toolApr, true);
+assert.ok(!aprHtml.includes('<img'), 'Tool input must be escaped');
+assert.ok(!aprHtml.includes('<b>why'), 'Policy reason must be escaped');
+assert.ok(aprHtml.includes('允许一次') && aprHtml.includes('总是允许') && aprHtml.includes('拒绝'), 'All options rendered');
 
-const aprOpHtml = sandbox.renderApprovalCardsHtml(
-  [{ id: 'apr_1', action: 'rm -rf', requester: 'alice', target_agent: 'node-1', summary: 'clean', status: 'pending' }],
-  false
-);
-assert.ok(!aprOpHtml.includes('批准执行'), 'Non-admin view must not include approve button');
+vm.runInContext("princ = { can_control: false, allowed_agents: ['other-node'] }", sandbox);
+const aprOpHtml = sandbox.aprCard({ ...toolApr, payload: { ...toolApr.payload } }, true);
+assert.ok(!aprOpHtml.includes('允许一次'), 'Operator outside the node ACL must not see decision buttons');
+vm.runInContext("princ = { can_control: false, allowed_agents: ['node-1'] }", sandbox);
+assert.ok(sandbox.aprCard(toolApr, true).includes('允许一次'), 'Operator with node access can decide');
+
+// 5. Tool cards escape inputs/outputs and summarise common tools
+const card = sandbox.toolCard({ id: 't1', name: 'Edit', status: 'done',
+  input: { file_path: '/tmp/<x>.py', old_string: '<script>a</script>', new_string: 'b' }, output: '<iframe>' });
+assert.ok(!card.includes('<script>a') && !card.includes('<iframe>') && !card.includes('<x>'), 'Tool card must escape');
+assert.ok(card.includes('class="del"') && card.includes('class="add"'), 'Edit renders a diff');
+assert.equal(sandbox.toolSummary('Bash', { command: 'ls -la' }), 'ls -la');
+assert.equal(sandbox.toolSummary('Read', { file_path: '/etc/hosts' }), '/etc/hosts');
+assert.equal(vm.runInContext("toolLabel('mcp__agentloom__memory_save')", sandbox), 'memory_save · agentloom');
+const truncated = sandbox.parseInput({ _truncated: '{"a":1' });
+assert.equal(truncated._raw, '{"a":1', 'Truncated tool input falls back to raw text');
+
+// 6. Live run event folding
+vm.runInContext("cur = 'th1'; agents = { cc: { online: true, meta: {} } }; requestAnimationFrame = () => 0;", sandbox);
+for (const ev of [
+  { kind: 'text', delta: 'Hel' }, { kind: 'text', delta: 'lo' },
+  { kind: 'tool_pending', id: 'x1', name: 'Bash' },
+  { kind: 'tool_start', id: 'x1', name: 'Bash', input: { command: 'ls' } },
+  { kind: 'tool_end', id: 'x1', is_error: false, output: 'a.txt' },
+  { kind: 'text', delta: 'done' },
+]) sandbox.applyEvent('cc', 'th1', 'run_1', ev);
+const run = vm.runInContext('runs.cc', sandbox);
+assert.equal(run.items.length, 3, 'text / tool / text');
+assert.equal(run.items[0].v, 'Hello');
+assert.equal(run.items[1].status, 'done');
+assert.equal(run.items[1].output, 'a.txt');
 
 // 5. Ensure no private host/node strings remain hardcoded in index.html
 assert.ok(!html.includes('us-hermes'), 'index.html should not hardcode us-hermes');
