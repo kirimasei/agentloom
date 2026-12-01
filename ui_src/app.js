@@ -1,5 +1,6 @@
 'use strict';
 let token=localStorage.getItem('agentloom_token')||'',me=localStorage.getItem('agentloom_sender')||'user',princ=null,ws=null,rt=null,hubcfg={};
+let revWasActive=false;
 let agents={},threads={},cur=null,msgs=[],apprs=[],closed=false,tinfo={},tset={},unread={},pendingNew=false,seq=0,hasMore=false,loadingOlder=false,fileCount=0;
 let runs={},atts=[],newSettings={},acI=0,acMode='',issued=null,pvArt=null,editingMem=null,liveQueued=false,memCache=[],srT=null;
 const openTools=new Set(),collapsedGroups=new Set(JSON.parse(localStorage.getItem('agentloom_groups')||'[]'));
@@ -94,8 +95,10 @@ function aprCard(a,inline){const p=a.payload||{},opts=p.options||['allow_once','
  const always=(n==='Bash'||n==='PowerShell')?'总是允许这条命令':(inp.file_path||inp.notebook_path||inp.path)?'总是允许此文件':inp.url?'总是允许此网址':'总是允许此工具';
  const lbl={allow_once:'允许',allow_always:always,deny:'拒绝'},key={allow_once:'1',allow_always:'2',deny:'3'};
  const btns=canDecide(a)?opts.map(o=>`<button type="button" class="btn sm${o==='allow_once'?' pri':o==='deny'?' no':''}" data-d="${o}" data-id="${esc(a.id)}">${lbl[o]||esc(o)}${inline?`<kbd>${key[o]||''}</kbd>`:''}</button>`).join(''):'<span class="note">等待有权限的人审批</span>';
+ const g=(a.thread_id===cur?tinfo:(threads[a.thread_id]||{})).agent_approvals,hi=!!(p.reason||p.kind==='pattern'||p.risk==='high');
+ const rv=g&&g.active?`<div class="note">${hi?'⚠ 高危操作，智能体互审不适用，需要人来决定':`🤖 已开启互审：${esc((g.approvers||[]).filter(x=>x!==a.target_agent&&x!==a.requester).join('、')||'无可用审查者')} 可以代为审批`}</div>`:'';
  const where=!inline&&a.thread_id&&a.thread_id!==cur?`<div class="where">对话：${esc((threads[a.thread_id]||{}).topic||a.thread_id)} · <button type="button" class="more" data-goto="${esc(a.thread_id)}">前往</button></div>`:'';
- return`<div class="apr"><div class="at">${title}${p.description&&isTool?` <small>· ${esc(p.description)}</small>`:''}</div>${p.reason?`<div class="why">⚠ ${esc(p.reason)}</div>`:''}${detail}<div class="ab">${btns}</div>${where}</div>`}
+ return`<div class="apr"><div class="at">${title}${p.description&&isTool?` <small>· ${esc(p.description)}</small>`:''}</div>${p.reason?`<div class="why">⚠ ${esc(p.reason)}</div>`:''}${detail}${rv}<div class="ab">${btns}</div>${where}</div>`}
 function renderDec(){const live=new Set(names().filter(liveFor));
  $('dec').innerHTML=apprs.filter(a=>a.status==='pending'&&!(a.thread_id===cur&&live.has(a.target_agent))).slice(0,3).map(a=>aprCard(a,false)).join('')}
 
@@ -147,7 +150,7 @@ function renderSide(){const q=$('ts').value.trim().toLowerCase();
  $('tl').innerHTML=keys.map(g=>{const items=groups.get(g),open=!collapsedGroups.has(g);if(keys.length===1&&g==='')return items.map(row).join('');
   return`<div class="grp"><button type="button" class="gh" data-grp="${esc(g)}">${open?'▾':'▸'} ${esc(g||'未归类')}<small>${items.length}</small></button>${open?items.map(row).join(''):''}</div>`}).join('')||`<p class="hint" style="padding:8px 12px">${q?'没有匹配的对话':'还没有对话'}</p>`;
  $('tk').hidden=!canControl();$('who').textContent='☺ '+me;
- $('agents').innerHTML=names().map(n=>{const a=agents[n],u=usageText(a);return`<button type="button" class="ag ${a.online?'':'off'}" data-n="${esc(n)}" style="--c:${col(n)}" title="${esc(prof(n).region)}${u?' · 额度 '+esc(u):''}"><i></i>${esc(n)}${u?` <small>${esc(u)}</small>`:''}</button>`}).join('');
+ $('agents').innerHTML=names().map(n=>{const a=agents[n],u=usageText(a);return`<button type="button" class="ag ${a.online?'':'off'}" data-n="${esc(n)}" style="--c:${col(n)}" title="${esc(prof(n).region)}${u?' · 额度 '+esc(u):''}${canControl()?' · 右键编辑标签，Shift+点击重启':''}"><i></i>${esc(n)}${u?` <small>${esc(u)}</small>`:''}</button>`}).join('');
  const on=names().filter(n=>agents[n].online).length;$('conn').textContent=ws&&ws.readyState===1?'':(ws&&ws.readyState===0?'连接中…':'重连中…');
  document.title=(cur?($('title').textContent+' · '):'')+'AgentLoom'+(on?'':' (无节点在线)')}
 function usageText(a){const w=a&&a.usage&&a.usage.windows;if(!w)return'';const p=[];if(w.five_hour&&w.five_hour.utilization!=null)p.push('5h '+Math.round(w.five_hour.utilization*100)+'%');if(w.seven_day&&w.seven_day.utilization!=null)p.push('7d '+Math.round(w.seven_day.utilization*100)+'%');return p.join(' · ')}
@@ -155,7 +158,7 @@ function usageText(a){const w=a&&a.usage&&a.usage.windows;if(!w)return'';const p
 /* ── header / feed ── */
 function head(){$('app').classList.toggle('home',!cur);$('wsb').hidden=!cur||!fsAgents().length;['setb','cls','del'].forEach(id=>$(id).hidden=!cur);$('cls').textContent=closed?'重开':'关闭';$('filb').textContent=fileCount?`文件 ${fileCount}`:'文件';
  $('title').textContent=cur?(tinfo.topic||(threads[cur]||{}).topic||'对话'):'新对话';
- const c=tinfo.message_count!=null?tinfo.message_count:msgs.length;$('sub').textContent=cur?[`${c} 条消息`,tinfo.project?`项目 ${tinfo.project}`:'',tinfo.max_rounds?`第 ${tinfo.round_count}/${tinfo.max_rounds} 轮`:''].filter(Boolean).join(' · '):'';
+ const c=tinfo.message_count!=null?tinfo.message_count:msgs.length;$('sub').textContent=cur?[`${c} 条消息`,tinfo.project?`项目 ${tinfo.project}`:'',tinfo.max_rounds?`第 ${tinfo.round_count}/${tinfo.max_rounds} 轮`:'',(tinfo.agent_approvals&&tinfo.agent_approvals.active)?`🤖 互审中（${tinfo.agent_approvals.used}/${tinfo.agent_approvals.max_decisions}）`:''].filter(Boolean).join(' · '):'';
  $('in').disabled=!!(cur&&closed);renderPills();renderSide()}
 function render(){head();renderDec();renderFeed()}
 function heroHtml(){const on=names().filter(n=>agents[n].online),h=new Date().getHours(),g=h<6?'夜深了':h<12?'早上好':h<18?'下午好':'晚上好';
@@ -322,7 +325,7 @@ async function openSettings(){let data={settings:{},agent_caps:{}};
  if(cur){const r=await jfetch(`/api/threads/${encodeURIComponent(cur)}/settings`);if(r.ok)data=r.data}
  else{data.settings=JSON.parse(JSON.stringify(newSettings));data.agent_caps=Object.fromEntries(names().filter(capsOf).map(n=>[n,capsOf(n)]))}
  const caps=data.agent_caps||{},tg=tgtAgent();const list=Object.keys(caps).sort((a,b)=>(b===tg)-(a===tg)||a.localeCompare(b));
- $('sethint').textContent=cur?'模型与权限立即生效；推理强度、工作目录和附加提示会在下一条消息时以同一会话重启生效。':'这些设置会随新对话的第一条消息一起生效。';
+ $('sethint').textContent=cur?'模型与权限立即生效；推理强度、工作目录和附加提示会以同一会话（保留上下文）自动重启生效，若正在回复则在本轮结束后生效。':'这些设置会随新对话的第一条消息一起生效。';
  $('setbody').innerHTML=list.map(n=>{const c=caps[n]||{},s=(data.settings||{})[n]||{},d=c.defaults||{};
   const sel=(k,opts)=>`<select data-k="${k}">${opts.map(o=>`<option value="${esc(o.id)}"${String(s[k]||'')===String(o.id)?' selected':''}>${esc(o.label)}</option>`).join('')}</select>`;
   const models=[{id:'',label:'默认'+(d.model?`（${d.model}）`:'')},...(c.models||[]).filter(m=>m.id)];if(s.model&&!models.some(m=>m.id===s.model))models.push({id:s.model,label:s.model});
@@ -330,11 +333,21 @@ async function openSettings(){let data={settings:{},agent_caps:{}};
   const modes=[{id:'',label:'默认'+(d.permission_mode?`（${modeLabel(c,d.permission_mode)}）`:'')},...(c.permission_modes||[])];
   return`<fieldset data-agent="${esc(n)}"><legend style="color:${col(n)}">${esc(n)}</legend><div class="grid4"><label class="fld">模型${sel('model',models)}</label><label class="fld">推理强度${sel('effort',efforts)}</label><label class="fld">权限模式${sel('permission_mode',modes)}</label><label class="fld">工作目录<input data-k="cwd" value="${esc(s.cwd||'')}" placeholder="${esc(d.cwd||'~')}"></label></div>
   <div class="row2"><label class="fld" style="flex:1">附加系统提示<input data-k="system_prompt" value="${esc(s.system_prompt||'')}" placeholder="可选，例如：回答用中文，先给结论"></label>${cur?`<button type="button" class="btn sm" data-reset="${esc(n)}" style="align-self:flex-end">新会话（清空上下文）</button>`:''}</div></fieldset>`}).join('')||'<p class="hint">没有支持会话设置的节点在线（需要 v0.4 Worker，例如 --adapter claude）。</p>';
+ revWasActive=false;if(cur&&canControl()){const g=((await jfetch(`/api/threads/${encodeURIComponent(cur)}/agent-approvals`)).data||{}).grant;revWasActive=!!(g&&g.active);$('setbody').insertAdjacentHTML('beforeend',reviewFieldset(g))}
  $('proj').value=((data.settings||{})['']||{}).project||'';$('setd').showModal()}
-async function saveSettings(){const all={};document.querySelectorAll('#setbody fieldset').forEach(fs=>{const s={};fs.querySelectorAll('[data-k]').forEach(el=>{s[el.dataset.k]=el.value.trim()});all[fs.dataset.agent]=s});const proj=$('proj').value.trim();
+function reviewFieldset(g){const on=!!(g&&g.active),ap=(g&&g.approvers||[]).join(', '),left=g&&g.remaining_seconds!=null?Math.round(g.remaining_seconds/60):null;
+ const st=g?(on?`生效中：已用 ${g.used}/${g.max_decisions} 次，剩余约 ${left} 分钟`:`已失效（${g.used>=g.max_decisions?'次数用完':'已过期'}）`):'未开启';
+ return`<fieldset id="revfs"><legend>🤖 智能体互审</legend><p class="hint">开启后，名单里的智能体可以互相审批本对话中的<b>非高危</b>请求：必须写理由、不能批自己的请求、“总是允许”会降级为单次允许。高危操作（策略强制确认、规则命中）始终只能由人审批。到期或次数用完自动失效，每次决定都会记录在对话里。</p>
+ <label class="fld" style="flex-direction:row;gap:8px;align-items:center"><input type="checkbox" id="reven"${on?' checked':''}>开启互审</label>
+ <div class="grid4"><label class="fld">审查者（节点名或 MCP 凭证名，逗号分隔，* 为全部）<input id="revap" value="${esc(ap||names().join(', '))}"></label><label class="fld">有效期（分钟）<input id="revmin" type="number" min="1" value="${g&&g.expires_at&&on?Math.max(1,left||1):120}"></label><label class="fld">最多审批次数<input id="revmax" type="number" min="1" value="${g?g.max_decisions:20}"></label></div><p class="note">${esc(st)}</p></fieldset>`}
+async function saveReview(){if(!$('revfs'))return true;const en=$('reven').checked,u=`/api/threads/${encodeURIComponent(cur)}/agent-approvals`;
+ if(en){const approvers=$('revap').value.split(/[,，\s]+/).map(x=>x.trim()).filter(Boolean);if(!approvers.length){toast('请填写审查者');return false}
+  const r=await jfetch(u,{method:'PUT',headers:jh,body:JSON.stringify({approvers,minutes:+$('revmin').value||120,max_decisions:+$('revmax').value||20})});return r.ok}
+ if(revWasActive){const r=await jfetch(u,{method:'DELETE'});return r.ok}return true}
+async function saveSettings(){const all={};document.querySelectorAll('#setbody fieldset[data-agent]').forEach(fs=>{const s={};fs.querySelectorAll('[data-k]').forEach(el=>{s[el.dataset.k]=el.value.trim()});all[fs.dataset.agent]=s});const proj=$('proj').value.trim();
  if(!cur){newSettings={...all,'':{project:proj}};$('setd').close();renderPills();toast('设置将在发送第一条消息时生效');return}
  let ok=true;for(const[a,s]of Object.entries(all)){const r=await jfetch(`/api/threads/${encodeURIComponent(cur)}/settings`,{method:'PUT',headers:jh,body:JSON.stringify({agent:a,settings:s})});if(r.ok)tset[a]=r.data.settings;else ok=false}
- const r=await jfetch(`/api/threads/${encodeURIComponent(cur)}/settings`,{method:'PUT',headers:jh,body:JSON.stringify({agent:'',settings:{project:proj}})});if(!r.ok)ok=false;
+ const r=await jfetch(`/api/threads/${encodeURIComponent(cur)}/settings`,{method:'PUT',headers:jh,body:JSON.stringify({agent:'',settings:{project:proj}})});if(!r.ok)ok=false;if(!await saveReview())ok=false;
  $('setd').close();renderPills();toast(ok?'已保存':'部分设置保存失败')}
 function openFiles(){$('fild').showModal();loadFiles()}
 async function loadFiles(){const r=await jfetch('/api/artifacts'+(cur?'?thread_id='+encodeURIComponent(cur):''));const l=(r.data&&r.data.artifacts)||[],q=$('filq').value.trim().toLowerCase();
@@ -358,10 +371,13 @@ function openSearch(){$('srd').showModal();$('srq').focus()}
 async function runSearch(){const q=$('srq').value.trim();if(q.length<2){$('srlist').innerHTML='';return}const r=await jfetch('/api/search?q='+encodeURIComponent(q));const l=(r.data&&r.data.results)||[];
  $('srlist').innerHTML=l.map(x=>`<div class="li"><div class="lx"><b>${esc(x.topic||x.thread_id)}</b><p>${esc(x.sender)}：${esc(x.content)}</p><small>${ago(x.timestamp)}</small></div><button type="button" class="btn sm" data-goto="${esc(x.thread_id)}">打开</button></div>`).join('')||'<p class="hint">没有找到</p>'}
 async function loadTk(){const r=await jfetch('/api/tokens'),b=$('tkl');if(!r.ok){b.textContent='无权查看。';return}
- const l=r.data.tokens||[];b.innerHTML=l.map(t=>`<div class="li"><div class="lx"><b>${esc(t.name)} <span class="badge">${esc(t.role)}</span>${t.revoked?'（已吊销）':''}</b><small>${esc(t.token_prefix)} · 节点 ${esc((t.allowed_agents||['*']).join(','))}</small></div>${t.revoked?'':`<button type="button" class="btn sm no" data-rv="${esc(t.id)}">吊销</button>`}</div>`).join('')||'<p class="hint">暂无子凭证。</p>'}
+ const l=r.data.tokens||[];b.innerHTML=l.map(t=>`<div class="li"><div class="lx"><b>${esc(t.name)} <span class="badge">${esc(t.role)}</span> <span class="badge">${t.kind==='agent'||(!t.kind&&t.role==='worker')?'🤖 智能体':'人类'}</span>${t.revoked?'（已吊销）':''}</b><small>${esc(t.token_prefix)} · 节点 ${esc((t.allowed_agents||['*']).join(','))}</small></div>${t.revoked||t.role==='admin'?'':`<button type="button" class="btn sm" data-kd="${esc(t.id)}" data-kv="${t.kind==='agent'?'human':'agent'}">${t.kind==='agent'?'标为人类':'标为智能体'}</button>`}${t.revoked?'':`<button type="button" class="btn sm no" data-rv="${esc(t.id)}">吊销</button>`}</div>`).join('')||'<p class="hint">暂无子凭证。</p>'}
 async function mkTk(){const name=$('tn').value.trim(),al=$('ta').value.split(',').map(x=>x.trim()).filter(Boolean);if(!name)return toast('请填写名称');
- const r=await jfetch('/api/tokens',{method:'POST',headers:jh,body:JSON.stringify({name,role:$('tr').value,allowed_agents:al.length?al:['*']})});if(!r.ok)return toast(errOf(r)||'签发失败');const d=r.data;
+ const r=await jfetch('/api/tokens',{method:'POST',headers:jh,body:JSON.stringify({name,role:$('tr').value,allowed_agents:al.length?al:['*'],kind:$('tkind').value})});if(!r.ok)return toast(errOf(r)||'签发失败');const d=r.data;
  issued=d;$('tn').value='';$('iss').innerHTML=`<div class="issued">${esc(d.token)}</div><p class="hint">只显示这一次，请立即保存。</p><div class="row2"><button type="button" class="btn sm pri" data-cp="t">复制口令</button>${d.mcp_config?'<button type="button" class="btn sm" data-cp="m">复制 MCP 配置</button>':d.worker_command?'<button type="button" class="btn sm" data-cp="w">复制 Worker 命令</button>':''}</div>`;loadTk()}
+async function setTkKind(id,kind){const r=await jfetch('/api/tokens/'+encodeURIComponent(id),{method:'PATCH',headers:jh,body:JSON.stringify({kind})});toast(r.ok?'已更新':'更新失败');loadTk()}
+let agEdit='';function openAgentLabel(n){const m=(agents[n]||{}).meta||{};agEdit=n;$('agh').textContent='节点标签：'+n;$('agr').value=m.region||'';$('agm').value=m.mono||'';$('agc').value=m.color||'';$('agd').showModal()}
+async function saveAgentLabel(){const body={region:$('agr').value.trim(),mono:$('agm').value.trim(),color:$('agc').value.trim()};const r=await jfetch(`/api/agents/${encodeURIComponent(agEdit)}/meta`,{method:'PATCH',headers:jh,body:JSON.stringify(body)});if(!r.ok)return toast(errOf(r)||'保存失败');$('agd').close();toast('已保存（持久生效）')}
 async function restart(n){const r=await jfetch(`/api/agents/${encodeURIComponent(n)}/control`,{method:'POST',headers:jh,body:JSON.stringify({action:'restart'})});toast(r.ok?'已向 '+n+' 发送重启指令':'重启失败')}
 async function toggleClosed(){const a=closed?'reopen':'close',r=await jfetch(`/api/thread/${encodeURIComponent(cur)}/${a}`,{method:'POST'});if(r.ok){closed=!closed;head()}else toast('操作失败')}
 async function delThread(){if(!cur||!confirm('删除这个对话及其中的所有消息和文件？此操作不可撤销。'))return;const r=await jfetch('/api/threads/'+encodeURIComponent(cur),{method:'DELETE'});if(r.ok){delete threads[cur];home();toast('已删除')}else toast('删除失败：'+errOf(r))}
@@ -412,6 +428,7 @@ function boot(){
   else if(x('[data-wssave]'))wsSave();
   else if(x('[data-wscancel]')){wsState.editing=false;renderWsFile()}
   else if(el=x('[data-d]'))decide(el);
+  else if(el=x('[data-kd]'))setTkKind(el.dataset.kd,el.dataset.kv);
   else if(el=x('.ti'))select(el.dataset.t);
   else if(el=x('.ag[data-n]')){if(e.shiftKey&&canControl())restart(el.dataset.n);else{$('tgt').value=el.dataset.n;$('tgt').onchange()}}
   else if(el=x('[data-q]')){$('in').value=el.dataset.q;autosize();$('in').focus()}
@@ -426,6 +443,8 @@ function boot(){
  $('mem').onclick=openMem;$('memx').onclick=()=>$('memd').close();$('madd').onclick=saveMem;let mqT=null;$('mq').oninput=()=>{clearTimeout(mqT);mqT=setTimeout(loadMems,250)};
  $('srch').onclick=openSearch;$('srx').onclick=()=>$('srd').close();$('srq').oninput=()=>{clearTimeout(srT);srT=setTimeout(runSearch,300)};
  $('tk').onclick=()=>{$('iss').innerHTML='';$('tkd').showModal();loadTk()};$('tkx').onclick=()=>$('tkd').close();$('mk').onclick=mkTk;
+ $('ags').onclick=saveAgentLabel;$('agx').onclick=()=>$('agd').close();
+ document.addEventListener('contextmenu',e=>{const el=e.target.closest&&e.target.closest('.ag[data-n]');if(el&&canControl()){e.preventDefault();openAgentLabel(el.dataset.n)}});
  document.querySelectorAll('dialog').forEach(d=>d.addEventListener('click',e=>{if(e.target===d)d.close()}));
  $('th').onclick=()=>{theme={auto:'light',light:'dark',dark:'auto'}[theme];localStorage.setItem('agentloom_theme',theme);applyTheme()};
  $('who').onclick=()=>{$('nm').value=me;$('nmd').showModal();$('nm').select()};

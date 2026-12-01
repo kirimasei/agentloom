@@ -7,6 +7,7 @@ const htmlPath = process.argv[2] || new URL('../src/agentloom/hub/static/index.h
 const html = fs.readFileSync(htmlPath, 'utf-8');
 const errors = [];
 const calls = [];
+const bodies = {};
 const sent = [];
 let sock = null;
 
@@ -41,6 +42,7 @@ function route(url, opts = {}) {
   const m = opts.method || 'GET';
   calls.push(`${m} ${u.pathname}${u.search}`);
   const p = u.pathname;
+  if (opts.body && typeof opts.body === 'string') bodies[`${m} ${p}`] = opts.body;
   if (p === '/api/auth/whoami') return { ok: true, name: 'admin', role: 'admin', allowed_agents: ['*'], can_control: true, token_id: 'root-admin' };
   if (p === '/api/threads') return { [TID]: thread };
   if (p === '/api/approvals') return { approvals: [] };
@@ -62,6 +64,10 @@ function route(url, opts = {}) {
   if (p === `/api/threads/${TID}/fs` && m === 'GET') return { path: '/w/a.py', content: 'x = 1\n<b>bold</b>\n', size: 10, mtime: 1, mime: 'text/x-python', writable: true, binary: false, encoding: 'utf-8' };
   if (p === `/api/threads/${TID}/fs` && m === 'PUT') return { path: '/w/a.py', size: 3, mtime: 2 };
   if (p === `/api/threads/${TID}/fs/export`) return { artifact: { id: 'art_5_bbbbbbbb', filename: 'a.py' } };
+  if (p === `/api/threads/${TID}/agent-approvals` && m === 'GET') return { thread_id: TID, grant: null };
+  if (p === `/api/threads/${TID}/agent-approvals` && m === 'PUT') return { ok: true, grant: { active: true } };
+  if (p === '/api/tokens' && m === 'GET') return { tokens: [{ id: 'tok_1', name: 'kimi', role: 'operator', kind: 'agent', token_prefix: 'al_op_x...', allowed_agents: ['*'] },
+    { id: 'tok_2', name: 'friend', role: 'operator', kind: '', token_prefix: 'al_op_y...', allowed_agents: ['cc'] }] };
   if (p.startsWith('/api/approvals/') && p.endsWith('/decide')) return { ok: true, approval: { id: 'apr_1', status: 'approved' } };
   return { ok: true };
 }
@@ -206,7 +212,30 @@ check(withFile && withFile.content.includes('art_9_aaaaaaaa'), 'attachment refer
 // dialogs
 $('setb').click(); await tick(60);
 check($('setd').open && $('setbody').querySelectorAll('select').length === 3, 'settings dialog with 3 selects');
+check($('revfs') && !$('reven').checked, 'admin sees the agent cross-review section (off)');
+$('reven').checked = true; $('revap').value = 'cc, kimi'; $('revmin').value = '30'; $('revmax').value = '5';
 $('setsave').click(); await tick(60);
+const grantBody = JSON.parse(bodies[`PUT /api/threads/${TID}/agent-approvals`] || '{}');
+check(JSON.stringify(grantBody.approvers) === '["cc","kimi"]' && grantBody.minutes === 30 && grantBody.max_decisions === 5, 'grant saved: ' + JSON.stringify(grantBody));
+push({ type: 'thread_update', thread: { id: TID, agent_approvals: { active: true, approvers: ['cc', 'kimi'], used: 1, max_decisions: 5, remaining_seconds: 600 } } });
+await tick(30);
+check($('sub').textContent.includes('互审中（1/5）'), 'subtitle shows cross-review status');
+push({ type: 'approval_created', approval: { id: 'apr_9', thread_id: TID, requester: 'hermes', target_agent: 'hermes', status: 'pending', action: 'deploy', summary: 'deploy test', payload: { options: ['allow_once', 'deny'] } } });
+await tick(30);
+check($('dec').textContent.includes('已开启互审') && $('dec').textContent.includes('cc'), 'pending card names possible agent reviewers');
+push({ type: 'approval_created', approval: { id: 'apr_10', thread_id: TID, requester: 'hermes', target_agent: 'hermes', status: 'pending', action: 'tool', summary: 'x', payload: { kind: 'tool', tool_name: 'Bash', input: { command: 'systemctl restart caddy' }, reason: '高风险命令', options: ['allow_once', 'deny'] } } });
+await tick(30);
+check($('dec').textContent.includes('高危操作，智能体互审不适用'), 'high-risk card says humans only');
+$('tk').click(); await tick(60);
+check($('tkd').open && $('tkl').textContent.includes('🤖 智能体') && $('tkl').querySelector('[data-kd="tok_2"]'), 'token list shows kind + toggle');
+$('tkl').querySelector('[data-kd="tok_2"]').click(); await tick(60);
+check(JSON.parse(bodies['PATCH /api/tokens/tok_2'] || '{}').kind === 'agent', 'token marked as agent');
+$('tkx').click();
+$('agents').querySelector('.ag[data-n="cc"]').dispatchEvent(new w.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+await tick(30);
+check($('agd').open, 'right-click opens the label editor for admins');
+$('agr').value = '甲骨文B · 主力'; $('agm').value = 'ob'; $('agc').value = '#22c55e'; $('ags').click(); await tick(60);
+check(JSON.parse(bodies['PATCH /api/agents/cc/meta'] || '{}').region === '甲骨文B · 主力', 'label saved via PATCH meta');
 $('filb').click(); await tick(60);
 check($('fild').open && $('fillist').querySelector('[data-pv]') && !$('fillist').querySelector('i'), 'files dialog lists escaped files');
 $('fillist').querySelector('[data-pv]').click(); await tick(60);
