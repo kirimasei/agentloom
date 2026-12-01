@@ -371,3 +371,36 @@ async def test_lazy_message_tail_and_pagination(tmp_path):
             assert since["messages"][0]["content"] == "msg 3" and len(since["messages"]) == 57
             assert (await c.delete(f"{hub.base}/api/threads/{tid}", headers=H)).status_code == 200
             assert (await c.get(f"{hub.base}/api/threads/{tid}", headers=H)).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_workspace_file_panel_relay(tmp_path):
+    async with Hub(tmp_path) as hub:
+        adapter = claude_adapter(tmp_path)
+        work = tmp_path / "work"
+        (work / "pkg").mkdir(parents=True)
+        (work / "pkg" / "mod.py").write_text("x = 1\n")
+        await hub.worker("cc", adapter)
+        H = {"X-Token": ADMIN}
+        async with httpx.AsyncClient(timeout=30) as c:
+            tid = (await c.post(f"{hub.base}/api/send", headers=H, json={"sender": "me", "role": "human", "content": "hello"})).json()["thread_id"]
+            ls = await c.get(f"{hub.base}/api/threads/{tid}/fs", headers=H, params={"agent": "cc", "op": "list", "path": ""})
+            assert ls.status_code == 200 and ls.json()["entries"][0]["name"] == "pkg"
+            rd = (await c.get(f"{hub.base}/api/threads/{tid}/fs", headers=H, params={"agent": "cc", "op": "read", "path": "pkg/mod.py"})).json()
+            assert rd["content"] == "x = 1\n"
+            wr = await c.put(f"{hub.base}/api/threads/{tid}/fs", headers=H, json={"agent": "cc", "path": "pkg/mod.py", "content": "x = 2\n", "expected_mtime": rd["mtime"]})
+            assert wr.status_code == 200 and (work / "pkg" / "mod.py").read_text() == "x = 2\n"
+            stale = await c.put(f"{hub.base}/api/threads/{tid}/fs", headers=H, json={"agent": "cc", "path": "pkg/mod.py", "content": "x", "expected_mtime": rd["mtime"]})
+            assert stale.status_code == 400 and "已被修改" in stale.json()["detail"]
+            esc = await c.get(f"{hub.base}/api/threads/{tid}/fs", headers=H, params={"agent": "cc", "op": "read", "path": "/etc/passwd"})
+            assert esc.status_code == 400
+            ex = await c.post(f"{hub.base}/api/threads/{tid}/fs/export", headers=H, json={"agent": "cc", "path": "pkg/mod.py"})
+            art = ex.json()["artifact"]
+            assert art["size_bytes"] == 6 and art["thread_id"] == tid
+            # operators may read but not write
+            op_tok = (await c.post(f"{hub.base}/api/tokens", headers=H, json={"name": "op", "role": "operator", "allowed_agents": ["*"]})).json()["token"]
+            r = await c.get(f"{hub.base}/api/threads/{tid}/fs", headers={"X-Token": op_tok}, params={"agent": "cc", "op": "list"})
+            assert r.status_code == 200
+            r = await c.put(f"{hub.base}/api/threads/{tid}/fs", headers={"X-Token": op_tok}, json={"agent": "cc", "path": "pkg/mod.py", "content": "hack"})
+            assert r.status_code == 403
+        await adapter.close()

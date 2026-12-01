@@ -107,6 +107,10 @@ class BaseAdapter(ABC):
         """Settings the UI may offer for this adapter (models, efforts, permission modes, features)."""
         return {"features": ["stream_text"]}
 
+    def workspace_roots(self, thread_id: str, settings: dict) -> list[str]:
+        """Directories the web file panel may browse for this thread ([] = file panel unsupported)."""
+        return []
+
     def build_meta(self) -> dict:
         """Return adapter metadata reported to the Hub upon registration."""
         return {"backend": self.adapter_name}

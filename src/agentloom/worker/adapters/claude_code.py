@@ -169,7 +169,7 @@ class ClaudeCodeAdapter(BaseAdapter):
             "models": MODELS,
             "efforts": EFFORTS,
             "permission_modes": PERMISSION_MODES,
-            "features": ["stream_events", "approvals", "interrupt", "sessions", "settings", "cwd"],
+            "features": ["stream_events", "approvals", "interrupt", "sessions", "settings", "cwd", "fs"],
             "defaults": {
                 "model": self.default_model,
                 "effort": self.default_effort,
@@ -180,6 +180,10 @@ class ClaudeCodeAdapter(BaseAdapter):
 
     def build_meta(self) -> dict:
         return {"backend": "claude-code", "model": self.default_model or "default"}
+
+    def workspace_roots(self, thread_id: str, settings: dict) -> list[str]:
+        eff = self._effective(thread_id, settings)
+        return list(dict.fromkeys([eff["cwd"], *self.add_dirs]))
 
     def set_unsolicited_handler(self, handler: Optional[UnsolicitedHandler]) -> None:
         self._unsolicited = handler

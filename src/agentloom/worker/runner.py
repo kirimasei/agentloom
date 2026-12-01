@@ -39,6 +39,7 @@ from agentloom.protocol import (
 )
 from agentloom.transfer import TransferError, download_artifact_async, upload_file_async
 from agentloom.worker.adapters import BaseAdapter, RunContext, RunResult
+from agentloom.worker.fs import MAX_READ, FSError, WorkspaceFS
 
 log = logging.getLogger("agentloom.worker")
 
@@ -202,6 +203,7 @@ class WorkerRunner:
         self._approval_ids: dict[str, str] = {}
         self._last_usage_sent = 0.0
         self._last_usage: Optional[dict] = None
+        self.fs = WorkspaceFS(getattr(self.adapter, "policy", None))
 
         # Wire the adapter back to us (sessions, approvals, usage, unsolicited output).
         if hasattr(self.adapter, "node_name"):
@@ -385,6 +387,8 @@ class WorkerRunner:
                     asyncio.create_task(self._apply_settings(msg))
                 elif msg_type == "session_reset":
                     asyncio.create_task(self._reset_session(msg))
+                elif msg_type == "fs_request":
+                    asyncio.create_task(self._handle_fs(msg))
                 elif msg_type == "control":
                     asyncio.create_task(self.handle_control(msg))
                 elif msg_type == "replaced":
@@ -430,6 +434,42 @@ class WorkerRunner:
         except Exception as exc:
             ok, detail = False, str(exc)
         await self.send_json({"type": "control_ack", "action": "session_reset", "thread_id": tid, "ok": ok, "detail": detail})
+
+    async def _handle_fs(self, msg: dict) -> None:
+        """Serve the web file panel: list / read / write / export inside the thread's workspace."""
+        req_id = msg.get("request_id") or ""
+        op = msg.get("op") or ""
+        tid = msg.get("thread_id") or ""
+        path = msg.get("path") or ""
+        try:
+            roots = self.adapter.workspace_roots(tid, msg.get("settings") or {})
+            if op == "list":
+                result = await asyncio.to_thread(self.fs.list, roots, path)
+            elif op == "read":
+                result = await asyncio.to_thread(self.fs.read, roots, path, int(msg.get("max_bytes") or 0) or MAX_READ)
+            elif op == "write":
+                result = await asyncio.to_thread(
+                    self.fs.write, roots, path, str(msg.get("content") or ""), msg.get("expected_mtime")
+                )
+            elif op == "export":
+                real, root = self.fs.resolve(roots, path)
+                self.fs._check(real, root, write=False)
+                if not os.path.isfile(real):
+                    raise FSError("只能导出文件")
+                async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=20.0)) as client:
+                    art = await upload_file_async(
+                        client, self.http_base_url, self.token, real, thread_id=tid or None,
+                        max_bytes=self.max_artifact_mb * 1024 * 1024,
+                    )
+                result = {"artifact": art}
+            else:
+                raise FSError(f"不支持的操作：{op}")
+            await self.send_json({"type": "fs_response", "request_id": req_id, "ok": True, "result": result})
+        except (FSError, TransferError, OSError) as exc:
+            await self.send_json({"type": "fs_response", "request_id": req_id, "ok": False, "error": str(exc)})
+        except Exception as exc:
+            log.exception("fs request failed")
+            await self.send_json({"type": "fs_response", "request_id": req_id, "ok": False, "error": f"内部错误：{exc}"})
 
     async def _on_usage(self, event: dict) -> None:
         info = event.get("rate_limit") or {}

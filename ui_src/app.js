@@ -153,7 +153,7 @@ function renderSide(){const q=$('ts').value.trim().toLowerCase();
 function usageText(a){const w=a&&a.usage&&a.usage.windows;if(!w)return'';const p=[];if(w.five_hour&&w.five_hour.utilization!=null)p.push('5h '+Math.round(w.five_hour.utilization*100)+'%');if(w.seven_day&&w.seven_day.utilization!=null)p.push('7d '+Math.round(w.seven_day.utilization*100)+'%');return p.join(' · ')}
 
 /* ── header / feed ── */
-function head(){$('app').classList.toggle('home',!cur);['setb','cls','del'].forEach(id=>$(id).hidden=!cur);$('cls').textContent=closed?'重开':'关闭';$('filb').textContent=fileCount?`文件 ${fileCount}`:'文件';
+function head(){$('app').classList.toggle('home',!cur);$('wsb').hidden=!cur||!fsAgents().length;['setb','cls','del'].forEach(id=>$(id).hidden=!cur);$('cls').textContent=closed?'重开':'关闭';$('filb').textContent=fileCount?`文件 ${fileCount}`:'文件';
  $('title').textContent=cur?(tinfo.topic||(threads[cur]||{}).topic||'对话'):'新对话';
  const c=tinfo.message_count!=null?tinfo.message_count:msgs.length;$('sub').textContent=cur?[`${c} 条消息`,tinfo.project?`项目 ${tinfo.project}`:'',tinfo.max_rounds?`第 ${tinfo.round_count}/${tinfo.max_rounds} 轮`:''].filter(Boolean).join(' · '):'';
  $('in').disabled=!!(cur&&closed);renderPills();renderSide()}
@@ -172,8 +172,8 @@ async function loadOlder(){if(!cur||!hasMore||loadingOlder||!msgs.length)return;
  if(my===seq&&r.ok){msgs=[...(r.data.messages||[]),...msgs];hasMore=!!r.data.has_more;renderFeed();f.scrollTop=f.scrollHeight-h0}loadingOlder=false}
 async function select(id){const my=++seq;cur=id;unread[id]=0;pendingNew=false;msgs=[];tinfo=threads[id]||{};tset={};hasMore=false;$('app').classList.remove('open');head();$('feed').innerHTML='<div class="col"><p class="note" style="text-align:center;margin-top:30px">加载中…</p></div>';
  const r=await jfetch('/api/threads/'+encodeURIComponent(id)+'?limit=150');if(my!==seq)return;if(!r.ok){toast('加载对话失败：'+errOf(r));return}const d=r.data;
- msgs=d.messages||[];hasMore=!!d.has_more;tinfo=d;tset=d.settings||{};fileCount=(d.artifacts||[]).length;closed=!!d.is_closed;$('tgt').dataset.ready='';$('tgt').dataset.user='';head();renderDec();renderFeed(true);if(!isMobile())$('in').focus()}
-function home(){cur=null;msgs=[];tinfo={};tset={};fileCount=0;closed=false;hasMore=false;seq++;$('app').classList.remove('open');$('tgt').dataset.ready='';$('tgt').dataset.user='';head();renderDec();renderFeed();if(!isMobile())$('in').focus()}
+ msgs=d.messages||[];hasMore=!!d.has_more;tinfo=d;tset=d.settings||{};fileCount=(d.artifacts||[]).length;closed=!!d.is_closed;$('tgt').dataset.ready='';$('tgt').dataset.user='';head();renderDec();renderFeed(true);if(!$('wsp').hidden){wsState.path='';wsState.file=null;openWs()}if(!isMobile())$('in').focus()}
+function home(){$('wsp').hidden=true;cur=null;msgs=[];tinfo={};tset={};fileCount=0;closed=false;hasMore=false;seq++;$('app').classList.remove('open');$('tgt').dataset.ready='';$('tgt').dataset.user='';head();renderDec();renderFeed();if(!isMobile())$('in').focus()}
 
 /* ── composer ── */
 function defaultTarget(){if(cur){const saved=localStorage.getItem('agentloom_tgt_'+cur);if(saved&&agents[saved])return saved;for(let i=msgs.length-1;i>=0;i--){if(agents[msgs[i].sender])return msgs[i].sender}
@@ -283,6 +283,40 @@ async function login(t){const r=await fetch('/api/auth/whoami',{headers:{'X-Toke
  $('auth').hidden=true;connect();home()}
 function logout(){localStorage.removeItem('agentloom_token');token='';clearTimeout(rt);ws&&ws.close();ws=null;$('auth').hidden=false}
 
+
+/* ── workspace panel ── */
+let wsState={agent:'',path:'',file:null,editing:false};
+const fsAgents=()=>names().filter(n=>agents[n].online&&((capsOf(n)||{}).features||[]).includes('fs'));
+function openWs(){if(!cur)return toast('请先打开一个对话');const l=fsAgents();if(!l.length)return toast('当前没有支持工作区的节点在线');
+ if(!l.includes(wsState.agent))wsState.agent=l.includes(tgtAgent())?tgtAgent():l[0];
+ $('wsa').innerHTML=l.map(n=>`<option value="${esc(n)}">${esc(n)}</option>`).join('');$('wsa').value=wsState.agent;$('wsp').hidden=false;wsList(wsState.path||'')}
+const fsq=(op,path)=>jfetch(`/api/threads/${encodeURIComponent(cur)}/fs?`+new URLSearchParams({agent:wsState.agent,op,path}));
+async function wsList(path){$('wsview').hidden=true;$('wslist').hidden=false;$('wscrumb').hidden=false;$('wslist').innerHTML='<p class="note" style="padding:8px">加载中…</p>';
+ const r=await fsq('list',path);if(!r.ok){$('wslist').innerHTML=`<p class="note" style="padding:8px">${esc(errOf(r))}</p>`;return}
+ const d=r.data;wsState.path=d.path;const rel=d.path.slice(d.root.length).split('/').filter(Boolean);let acc=d.root.replace(/\/$/,'');
+ let crumb=`<button type="button" data-wsp="${esc(d.root)}">${esc(d.root)}</button>`;rel.forEach(seg=>{acc+='/'+seg;crumb+=`/<button type="button" data-wsp="${esc(acc)}">${esc(seg)}</button>`});
+ if(d.roots.length>1)crumb+=' '+d.roots.filter(x=>x!==d.root).map(x=>`<button type="button" data-wsp="${esc(x)}">[${esc(x)}]</button>`).join(' ');
+ $('wscrumb').innerHTML=crumb;const base=d.path.replace(/\/$/,'');
+ const rows=d.entries.map(e=>{const full=base+'/'+e.name;if(e.blocked)return`<div class="we blocked" title="受保护的路径，不能查看"><i>⊘</i><span>${esc(e.name)}</span></div>`;
+  return e.type==='dir'?`<button type="button" class="we" data-wsp="${esc(full)}"><i>▸</i><span>${esc(e.name)}/</span></button>`:`<button type="button" class="we" data-wsf="${esc(full)}"><i>·</i><span>${esc(e.name)}</span><small>${e.type==='file'?fmt(e.size):esc(e.type)}</small></button>`}).join('');
+ $('wslist').innerHTML=(d.parent?`<button type="button" class="we" data-wsp="${esc(d.parent)}"><i>↰</i><span>..</span></button>`:'')+(rows||'<p class="note" style="padding:8px">空目录</p>')+(d.truncated?'<p class="note">只显示前 2000 项</p>':'')}
+async function wsOpen(path){$('wslist').hidden=true;$('wscrumb').hidden=true;$('wsview').hidden=false;$('wsbody').innerHTML='<p class="note">加载中…</p>';$('wsname').textContent=path.split('/').pop();$('wsname').title=path;$('wsacts').innerHTML='';
+ const r=await fsq('read',path);if(!r.ok){$('wsbody').innerHTML=`<p class="note">${esc(errOf(r))}</p>`;return}
+ wsState.file=r.data;wsState.editing=false;renderWsFile()}
+function renderWsFile(){const f=wsState.file;if(!f)return;const acts=['<button type="button" class="btn sm" data-wsins>插入到消息</button>','<button type="button" class="btn sm" data-wsexp>下载</button>'];
+ if(canControl()&&f.writable&&!f.binary&&!f.truncated)acts.push(wsState.editing?'<button type="button" class="btn sm pri" data-wssave>保存</button><button type="button" class="btn sm" data-wscancel>取消</button>':'<button type="button" class="btn sm" data-wsedit>编辑</button>');
+ $('wsacts').innerHTML=acts.join('');
+ const info=`<p class="note">${fmt(f.size)} · 修改于 ${new Date(f.mtime*1000).toLocaleString('zh-CN')}${f.truncated?' · 只显示前 2 MB':''}${f.writable?'':' · 只读'}</p>`;
+ let body;if(f.encoding==='base64'&&/^image\//.test(f.mime||''))body=`<img src="data:${esc(f.mime)};base64,${esc(f.content)}" alt="">`;
+ else if(f.binary)body='<p class="hint">二进制文件，不能直接预览，可以下载。</p>';
+ else if(wsState.editing)body=`<textarea id="wsedit" spellcheck="false">${esc(f.content)}</textarea>`;
+ else if(/\.md$/i.test(f.path))body=`<div class="md">${formatContent(f.content)}</div>`;
+ else{const lines=f.content.split('\n');if(lines.length>1&&lines[lines.length-1]==='')lines.pop();body=`<div class="code">${lines.slice(0,20000).map(l=>`<div>${esc(l)}</div>`).join('')}</div>`}
+ $('wsbody').innerHTML=info+body;if(wsState.editing)$('wsedit').focus()}
+async function wsSave(){const f=wsState.file,content=$('wsedit').value;const r=await jfetch(`/api/threads/${encodeURIComponent(cur)}/fs`,{method:'PUT',headers:jh,body:JSON.stringify({agent:wsState.agent,path:f.path,content,expected_mtime:f.mtime})});
+ if(!r.ok)return toast('保存失败：'+errOf(r));toast('已保存');wsOpen(f.path)}
+async function wsExport(){const f=wsState.file;toast('正在准备下载…');const r=await jfetch(`/api/threads/${encodeURIComponent(cur)}/fs/export`,{method:'POST',headers:jh,body:JSON.stringify({agent:wsState.agent,path:f.path})});if(!r.ok)return toast('导出失败：'+errOf(r));dl(r.data.artifact.id,r.data.artifact.filename)}
+function wsInsert(){const i=$('in');i.value+=(i.value&&!/\s$/.test(i.value)?' ':'')+'`'+wsState.file.path+'` ';autosize();i.focus()}
 /* ── dialogs ── */
 async function openSettings(){let data={settings:{},agent_caps:{}};
  if(cur){const r=await jfetch(`/api/threads/${encodeURIComponent(cur)}/settings`);if(r.ok)data=r.data}
@@ -370,11 +404,21 @@ function boot(){
   else if(el=x('[data-reset]')){const n=el.dataset.reset;if(confirm(`清空 ${n} 在这个对话里的上下文，下一条消息开启新会话？`))jfetch(`/api/threads/${encodeURIComponent(cur)}/reset_session`,{method:'POST',headers:jh,body:JSON.stringify({agent:n})}).then(r=>toast(r.ok?'已开启新会话':'失败：'+errOf(r)))}
   else if(el=x('[data-me]')){const m=memCache.find(y=>y.id===el.dataset.me);if(m){editingMem=m.id;$('mscope').value=m.scope;$('mtitle').value=m.title;$('mcontent').value=m.content;$('madd').textContent='保存修改';$('medit').textContent='正在编辑：'+m.title;$('mcontent').focus()}}
   else if(el=x('[data-md]')){if(confirm('删除这条记忆？'))jfetch('/api/memories/'+encodeURIComponent(el.dataset.md),{method:'DELETE'}).then(()=>loadMems())}
+  else if(el=x('[data-wsp]'))wsList(el.dataset.wsp);
+  else if(el=x('[data-wsf]'))wsOpen(el.dataset.wsf);
+  else if(x('[data-wsins]'))wsInsert();
+  else if(x('[data-wsexp]'))wsExport();
+  else if(x('[data-wsedit]')){wsState.editing=true;renderWsFile()}
+  else if(x('[data-wssave]'))wsSave();
+  else if(x('[data-wscancel]')){wsState.editing=false;renderWsFile()}
   else if(el=x('[data-d]'))decide(el);
   else if(el=x('.ti'))select(el.dataset.t);
   else if(el=x('.ag[data-n]')){if(e.shiftKey&&canControl())restart(el.dataset.n);else{$('tgt').value=el.dataset.n;$('tgt').onchange()}}
   else if(el=x('[data-q]')){$('in').value=el.dataset.q;autosize();$('in').focus()}
   else if(el=x('.cp')){const r=el.closest('.msg'),m=r&&msgs[+r.dataset.i];if(m)copyText(m.content||'')}});
+ $('wsb').onclick=()=>$('wsp').hidden?openWs():($('wsp').hidden=true);$('wsx').onclick=()=>$('wsp').hidden=true;
+ $('wsr').onclick=()=>$('wsview').hidden?wsList(wsState.path):wsOpen(wsState.file.path);$('wsback').onclick=()=>wsList(wsState.path);
+ $('wsa').onchange=()=>{wsState.agent=$('wsa').value;wsState.path='';wsList('')};
  $('title').onclick=()=>cur&&rename();$('cls').onclick=toggleClosed;$('del').onclick=delThread;
  $('setb').onclick=openSettings;$('setsave').onclick=saveSettings;$('setx').onclick=()=>$('setd').close();
  $('filb').onclick=openFiles;$('filx').onclick=()=>$('fild').close();$('filq').oninput=loadFiles;$('filup').onclick=()=>{$('file').dataset.thread='1';$('file').click()};

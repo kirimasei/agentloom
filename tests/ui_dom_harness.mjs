@@ -15,7 +15,7 @@ const caps = {
   models: [{ id: '', label: '默认' }, { id: 'opus', label: 'Opus' }, { id: 'haiku', label: 'Haiku' }],
   efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
   permission_modes: [{ id: 'manual', label: '每次询问' }, { id: 'yolo', label: '全部放行' }],
-  features: ['stream_events', 'approvals', 'interrupt', 'sessions', 'settings', 'cwd'],
+  features: ['stream_events', 'approvals', 'interrupt', 'sessions', 'settings', 'cwd', 'fs'],
   defaults: { model: '', effort: 'high', permission_mode: 'manual', cwd: '~' },
 };
 const agents = {
@@ -57,12 +57,17 @@ function route(url, opts = {}) {
   if (p === '/api/uploads' && m === 'POST') return { upload_id: 'up_1', received: 0, chunk_size: 4 };
   if (p.startsWith('/api/uploads/up_1') && m === 'PUT') return { received: Number(u.searchParams.get('offset')) + 4 > 10 ? 10 : Number(u.searchParams.get('offset')) + 4 };
   if (p === '/api/uploads/up_1/complete') return { ok: true, artifact: { id: 'art_9_aaaaaaaa', filename: 'f.txt', size_bytes: 10 } };
+  if (p === `/api/threads/${TID}/fs` && m === 'GET' && u.searchParams.get('op') === 'list') return { path: '/w', root: '/w', roots: ['/w'], parent: '',
+    entries: [{ name: '.secrets', type: 'dir', blocked: true }, { name: 'src', type: 'dir' }, { name: 'a.py', type: 'file', size: 10 }] };
+  if (p === `/api/threads/${TID}/fs` && m === 'GET') return { path: '/w/a.py', content: 'x = 1\n<b>bold</b>\n', size: 10, mtime: 1, mime: 'text/x-python', writable: true, binary: false, encoding: 'utf-8' };
+  if (p === `/api/threads/${TID}/fs` && m === 'PUT') return { path: '/w/a.py', size: 3, mtime: 2 };
+  if (p === `/api/threads/${TID}/fs/export`) return { artifact: { id: 'art_5_bbbbbbbb', filename: 'a.py' } };
   if (p.startsWith('/api/approvals/') && p.endsWith('/decide')) return { ok: true, approval: { id: 'apr_1', status: 'approved' } };
   return { ok: true };
 }
 
 const vc = new VirtualConsole();
-vc.on('jsdomError', e => errors.push('jsdomError: ' + (e.stack || e.message)));
+vc.on('jsdomError', e => { if (!/Not implemented: navigation/.test(e.message)) errors.push('jsdomError: ' + (e.stack || e.message)); });
 vc.on('error', e => errors.push('console.error: ' + e));
 
 const dom = new JSDOM(html, {
@@ -111,6 +116,25 @@ check($('feed').querySelectorAll('.msg.asst .tr').length === 2, 'timeline tools 
 check($('feed').querySelector('.msg.asst .tr .cnt'), 'edit shows +/- counts');
 check($('tgt').value === 'cc', 'default target = last agent in thread');
 check($('pm').value === 'opus' && !$('pm').hidden, 'model pill reflects thread setting');
+
+// workspace panel
+check(!$('wsb').hidden, 'workspace button visible for fs-capable agent');
+$('wsb').click(); await tick(80);
+check(!$('wsp').hidden && $('wslist').querySelectorAll('[data-wsf]').length === 1, 'workspace lists files');
+check($('wslist').querySelector('.we.blocked') && !$('wslist').querySelector('.we.blocked[data-wsp]'), 'blocked entry is not clickable');
+$('wslist').querySelector('[data-wsf]').click(); await tick(80);
+check(!$('wsview').hidden && $('wsbody').querySelectorAll('.code div').length === 2, 'file shown with line rows');
+check(!$('wsbody').querySelector('.code b'), 'file content escaped');
+$('wsacts').querySelector('[data-wsins]').click(); await tick();
+check($('in').value.includes('`/w/a.py`'), 'insert path into composer');
+$('in').value = ''; $('in').dispatchEvent(new w.Event('input'));
+$('wsacts').querySelector('[data-wsedit]').click(); await tick();
+$('wsedit').value = 'x=2'; $('wsacts').querySelector('[data-wssave]').click(); await tick(80);
+check(calls.some(c => c === `PUT /api/threads/${TID}/fs`), 'save calls PUT fs');
+$('wsacts').querySelector('[data-wsexp]').click(); await tick(80);
+check(calls.some(c => c === `POST /api/threads/${TID}/fs/export`), 'export calls fs/export');
+$('wsx').click(); await tick();
+check($('wsp').hidden, 'panel closes');
 
 // live run
 push({ type: 'agent_status', agent: 'cc', state: 'working', thread_id: TID, run_id: 'run_1', timestamp: new Date().toISOString() });

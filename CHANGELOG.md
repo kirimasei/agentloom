@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.1
+
+### Added
+- Workspace file panel: browse the agent's working directory, view files (line numbers, Markdown,
+  images), insert paths into the composer, export files for download, admin-only editing with
+  conflict detection. Confined to the thread's workspace roots and the same tool policy the agent obeys
+  (credential paths unreadable, protected/sensitive-config paths read-only).
+
+### Fixed
+- "Always allow" now remembers only the exact command / file path. Claude Code's prefix-wildcard
+  permission suggestions are no longer applied or persisted.
+
 ## 0.4.0
 
 ### Added

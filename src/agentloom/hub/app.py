@@ -374,6 +374,18 @@ class AgentTargetRequest(BaseModel):
     agent: Optional[str] = None
 
 
+class FsWriteRequest(BaseModel):
+    agent: str
+    path: str
+    content: str = ""
+    expected_mtime: Optional[float] = None
+
+
+class FsExportRequest(BaseModel):
+    agent: str
+    path: str
+
+
 class MemoryCreateRequest(BaseModel):
     content: str
     title: str = ""
@@ -408,6 +420,29 @@ class HubState:
         self.approval_worker_requests: dict[str, tuple[str, str]] = {}
         self.worker_request_approvals: dict[tuple[str, str], str] = {}
         self.upload_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self.fs_pending: dict[str, asyncio.Future] = {}
+
+    async def fs_call(self, agent: str, request: dict, timeout: float = 30.0) -> dict:
+        """Relay a workspace file request to a worker and wait for its fs_response."""
+        if not self.is_agent_online(agent):
+            raise HTTPException(status_code=409, detail=f"节点 {agent} 不在线")
+        caps = ((self.agents.get(agent) or {}).get("meta") or {}).get("adapter_caps") or {}
+        if "fs" not in (caps.get("features") or []):
+            raise HTTPException(status_code=409, detail=f"节点 {agent} 不支持文件面板（需要 v0.4.1+ 的 claude 适配器）")
+        req_id = f"fs_{secrets.token_hex(6)}"
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.fs_pending[req_id] = fut
+        try:
+            if not await self.send_to_agent(agent, {"type": "fs_request", "request_id": req_id, **request}):
+                raise HTTPException(status_code=502, detail="发送到节点失败")
+            msg = await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=504, detail="节点响应超时")
+        finally:
+            self.fs_pending.pop(req_id, None)
+        if not msg.get("ok"):
+            raise HTTPException(status_code=400, detail=str(msg.get("error") or "操作失败")[:500])
+        return msg.get("result") or {}
 
     @property
     def auth(self) -> AuthManager:
@@ -1324,6 +1359,56 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         await state.system_note(t, f"[新会话] @{name} 在本线程的上下文已清空，下一条消息将开启新会话", persist=True)
         return {"ok": True}
 
+    # ── Workspace file panel (relayed to the worker) ──────────────────
+    def fs_target(thread_id: str, agent: str, principal: Principal) -> Thread:
+        t = get_visible_thread(thread_id, principal)
+        if not agent or not principal.can_access_agent(agent):
+            raise HTTPException(status_code=403, detail=f"无权访问节点 {agent}")
+        return t
+
+    @app.get("/api/threads/{thread_id}/fs")
+    async def fs_get(
+        thread_id: str,
+        agent: str,
+        op: str = "list",
+        path: str = "",
+        max_bytes: int = 0,
+        principal: Principal = Depends(require_operator),
+    ):
+        t = fs_target(thread_id, agent, principal)
+        if op not in ("list", "read"):
+            raise HTTPException(status_code=400, detail="op must be list or read")
+        return await state.fs_call(
+            agent,
+            {"op": op, "thread_id": t.id, "path": path, "max_bytes": max_bytes, "settings": state.effective_settings(t.id, agent)},
+        )
+
+    @app.put("/api/threads/{thread_id}/fs")
+    async def fs_put(thread_id: str, req: FsWriteRequest, principal: Principal = Depends(require_admin)):
+        t = fs_target(thread_id, req.agent, principal)
+        result = await state.fs_call(
+            req.agent,
+            {
+                "op": "write",
+                "thread_id": t.id,
+                "path": req.path,
+                "content": req.content,
+                "expected_mtime": req.expected_mtime,
+                "settings": state.effective_settings(t.id, req.agent),
+            },
+        )
+        await state.system_note(t, f"[文件面板] {principal.name} 修改了 {result.get('path')}", persist=True)
+        return result
+
+    @app.post("/api/threads/{thread_id}/fs/export")
+    async def fs_export(thread_id: str, req: FsExportRequest, principal: Principal = Depends(require_operator)):
+        t = fs_target(thread_id, req.agent, principal)
+        return await state.fs_call(
+            req.agent,
+            {"op": "export", "thread_id": t.id, "path": req.path, "settings": state.effective_settings(t.id, req.agent)},
+            timeout=900,
+        )
+
     @app.get("/api/search")
     async def search(q: str, limit: int = 50, principal: Principal = Depends(require_operator)):
         q = (q or "").strip()
@@ -1942,6 +2027,12 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
                 }
                 info["usage"] = compact
                 await state.send_to_humans({"type": "agent_usage", "agent": agent_name, "usage": compact}, agent_scope=agent_name)
+            return
+
+        if msg_type == "fs_response":
+            fut = state.fs_pending.get(msg.get("request_id") or "")
+            if fut and not fut.done():
+                fut.set_result(msg)
             return
 
         if msg_type == "message":
