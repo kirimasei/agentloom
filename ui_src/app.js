@@ -1,9 +1,9 @@
 'use strict';
 let token=localStorage.getItem('agentloom_token')||'',me=localStorage.getItem('agentloom_sender')||'user',princ=null,ws=null,rt=null,hubcfg={};
-let agents={},threads={},cur=null,msgs=[],apprs=[],closed=false,tinfo={},tset={},unread={},fresh=true,pendingNew=false,seq=0,hasMore=false,loadingOlder=false,fileCount=0;
-let runs={},atts=[],newSettings={},acI=0,issued=null,pvArt=null,editingMem=null,liveQueued=false;
-const openTools=new Set(),exp=new Set();
-const $=id=>document.getElementById(id),W=20;
+let agents={},threads={},cur=null,msgs=[],apprs=[],closed=false,tinfo={},tset={},unread={},pendingNew=false,seq=0,hasMore=false,loadingOlder=false,fileCount=0;
+let runs={},atts=[],newSettings={},acI=0,acMode='',issued=null,pvArt=null,editingMem=null,liveQueued=false,memCache=[],srT=null;
+const openTools=new Set(),collapsedGroups=new Set(JSON.parse(localStorage.getItem('agentloom_groups')||'[]'));
+const $=id=>document.getElementById(id);
 const api=(p,o={})=>fetch(p,{...o,headers:{'X-Token':token,...(o.headers||{})}});
 const jh={'Content-Type':'application/json'};
 async function jfetch(p,o={}){const r=await api(p,o).catch(()=>null);if(!r)return{ok:false,status:0,data:null};let d=null;try{d=await r.json()}catch(e){}return{ok:r.ok,status:r.status,data:d}}
@@ -13,18 +13,18 @@ const esc=s=>escapeHtml(s==null?'':s);
 const clip=(s,n)=>{s=String(s==null?'':s);return s.length>n?s.slice(0,n)+`\n…（共 ${s.length} 字符）`:s};
 const hue=n=>{let h=0;for(const c of String(n))h=(h*31+c.charCodeAt(0))%360;return h};
 const slot=n=>{const i=Object.keys(agents).sort().indexOf(n);return i<0?hue(n)%12:i};
-function prof(n){const m=(agents[n]&&agents[n].meta)||{};const c=/^#[0-9a-f]{6}$/i.test(m.color||'')?m.color:`hsl(${slot(n)*137.508%360} 64% var(--L))`;return{c,region:m.region||m.backend||'远端节点'}}
+function prof(n){const m=(agents[n]&&agents[n].meta)||{};const c=/^#[0-9a-f]{6}$/i.test(m.color||'')?m.color:`hsl(${slot(n)*137.508%360} 55% 50%)`;return{c,region:m.region||m.backend||'远端节点'}}
 const getNodeProfile=n=>{const c=prof(n).c;return{color:c,bg:`color-mix(in srgb, ${c} 16%, transparent)`}};
-const col=n=>agents[n]?prof(n).c:'var(--ink)';
-const toast=t=>{const e=document.createElement('div');e.className='toast';e.textContent=t;$('toasts').append(e);setTimeout(()=>e.remove(),3600)};
+const col=n=>agents[n]?prof(n).c:'var(--acc)';
+const mono=n=>{const m=((agents[n]||{}).meta||{}).mono;return(m||String(n||'?').replace(/[^A-Za-z0-9]/g,'').slice(0,2)||'?').toUpperCase()};
+const toast=t=>{const e=document.createElement('div');e.className='toast';e.textContent=t;$('toasts').append(e);setTimeout(()=>e.remove(),3200)};
 const showToast=(k,t)=>toast(t);
-const ago=s=>{if(!s)return'';const d=(Date.now()-new Date(s))/1000;return d<45?'刚刚':d<3600?`${~~(d/60)}分钟前`:d<86400?`${~~(d/3600)}小时前`:`${~~(d/86400)}天前`};
+const ago=s=>{if(!s)return'';const d=(Date.now()-new Date(s))/1000;return d<45?'刚刚':d<3600?`${~~(d/60)} 分钟前`:d<86400?`${~~(d/3600)} 小时前`:d<86400*7?`${~~(d/86400)} 天前`:new Date(s).toLocaleDateString('zh-CN')};
 const clock=s=>new Date(s||Date.now()).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
 const fmt=n=>n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KB':n<1073741824?(n/1048576).toFixed(1)+' MB':(n/1073741824).toFixed(2)+' GB';
 const fmtSec=s=>s<60?`${Math.floor(s)} 秒`:s<3600?`${Math.floor(s/60)} 分 ${Math.floor(s%60)} 秒`:`${Math.floor(s/3600)} 小时 ${Math.floor(s%3600/60)} 分`;
 const fmtN=n=>n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?(n/1e3).toFixed(1)+'k':String(n);
 const names=()=>Object.keys(agents).sort((a,b)=>(agents[b].online-agents[a].online)||a.localeCompare(b));
-const cols=()=>['you',...names().slice(0,14)];
 const mentionsOf=m=>(m.mentions&&m.mentions.length?m.mentions:[...String(m.content||'').matchAll(/@([\w-]+)/g)].map(x=>x[1])).filter(n=>agents[n]);
 const capsOf=n=>((agents[n]||{}).meta||{}).adapter_caps||null;
 const EFFORT={low:'低',medium:'中',high:'高',xhigh:'超高',max:'最大'};
@@ -33,66 +33,70 @@ function modeLabel(c,id){const m=((c&&c.permission_modes)||[]).find(x=>x.id===id
 const shortModel=m=>String(m||'').replace(/^claude-/,'').replace(/-\d{8}$/,'');
 const canControl=()=>!!(princ&&princ.can_control);
 const canDecide=a=>!!princ&&(princ.can_control||(princ.allowed_agents||[]).includes('*')||(princ.allowed_agents||[]).includes(a.target_agent));
-const PH='输入消息… Enter 发送，Shift+Enter 换行';
+const isMobile=()=>window.matchMedia&&window.matchMedia('(max-width:820px)').matches;
 
-/* ── weave gutter ── */
-function gut(sender,targets,live){const cs=cols(),w=cs.length>9?14:W,si=Math.max(0,cs.indexOf(agents[sender]?sender:'you'));
- let h=`<div class="g" style="--G:${cs.length*w}px">`;
- cs.forEach((n,i)=>h+=`<i class="th ${i==0||(agents[n]&&agents[n].online)?'on':''}" style="left:${i*w+10}px;--c:${col(n)}"></i>`);
- targets.forEach(t=>{const ti=cs.indexOf(t);if(ti<0||ti===si)return;const a=Math.min(si,ti),b=Math.max(si,ti);
-  h+=`<i class="wf" style="left:${a*w+10}px;width:${(b-a)*w}px;--c:${col(sender)};transform-origin:${ti>si?'left':'right'}"></i><i class="tg" style="left:${ti*w+10}px;--c:${col(t)}"></i>`});
- return h+`<b class="dot" style="left:${si*w+10}px;--c:${col(sender)}"></b></div>`}
-
-/* ── tool rendering ── */
+/* ── tools ── */
 function parseInput(x){if(x==null)return{};if(typeof x==='string'){try{const v=JSON.parse(x);return v&&typeof v==='object'?v:{_raw:x}}catch(e){return{_raw:x}}}if(x._truncated)return{_raw:x._truncated};return x}
 const toolLabel=n=>{n=String(n||'');const m=n.match(/^mcp__(.+?)__(.+)$/);return m?`${m[2]} · ${m[1]}`:n||'工具'};
 function toolSummary(name,i){const n=String(name||'');if(i._raw)return i._raw.slice(0,240);
  if(n==='Bash'||n==='PowerShell')return i.command||'';if(i.file_path)return i.file_path;if(i.notebook_path)return i.notebook_path;
  if(n==='Glob'||n==='Grep')return(i.pattern||'')+(i.path?'  ·  '+i.path:'');if(i.url)return i.url;if(i.query)return i.query;
- if(n==='TodoWrite'&&Array.isArray(i.todos))return i.todos.length+' 项待办';if(i.description)return i.description;if(i.prompt)return i.prompt;
+ if(n==='TodoWrite'&&Array.isArray(i.todos))return i.todos.length+' 项';if(i.description)return i.description;if(i.prompt)return i.prompt;
  const v=Object.values(i).find(v=>typeof v==='string');return v||''}
-const diffHtml=(a,b)=>`<pre class="del">${esc(clip(a||'',3000))}</pre><pre class="add">${esc(clip(b||'',3000))}</pre>`;
+function lineDiff(a,b){const A=String(a??'').split('\n'),B=String(b??'').split('\n'),n=A.length,m=B.length;
+ if(n*m>90000)return[...A.map(l=>['d',l]),...B.map(l=>['a',l])];
+ const dp=Array.from({length:n+1},()=>new Uint16Array(m+1));
+ for(let i=n-1;i>=0;i--)for(let j=m-1;j>=0;j--)dp[i][j]=A[i]===B[j]?dp[i+1][j+1]+1:Math.max(dp[i+1][j],dp[i][j+1]);
+ const out=[];let i=0,j=0;while(i<n&&j<m){if(A[i]===B[j]){out.push(['c',A[i]]);i++;j++}else if(dp[i+1][j]>=dp[i][j+1])out.push(['d',A[i++]]);else out.push(['a',B[j++]])}
+ while(i<n)out.push(['d',A[i++]]);while(j<m)out.push(['a',B[j++]]);return out}
+function diffBlock(lines){const keep=new Array(lines.length).fill(false);lines.forEach((l,i)=>{if(l[0]!=='c')for(let k=Math.max(0,i-3);k<=Math.min(lines.length-1,i+3);k++)keep[k]=true});
+ let h='',skipped=0;lines.slice(0,4000).forEach((l,i)=>{if(!keep[i]){skipped++;return}if(skipped){h+=`<div class="h">⋯ ${skipped} 行未改动</div>`;skipped=0}h+=`<div class="${l[0]}">${l[0]==='a'?'+':l[0]==='d'?'-':' '} ${esc(l[1])}</div>`});
+ if(skipped)h+=`<div class="h">⋯ ${skipped} 行未改动</div>`;return`<div class="diff">${h}</div>`}
+function editDiff(n,i){let lines=[];if(n==='Edit')lines=lineDiff(i.old_string,i.new_string);else if(n==='MultiEdit'&&Array.isArray(i.edits))i.edits.forEach((e,k)=>{if(k)lines.push(['h','']);lines=lines.concat(lineDiff(e.old_string,e.new_string))});else if(n==='Write')lines=String(i.content??'').split('\n').map(l=>['a',l]);
+ const a=lines.filter(l=>l[0]==='a').length,d=lines.filter(l=>l[0]==='d').length;return{lines,a,d}}
+function diffHtml(a,b){return diffBlock(lineDiff(a,b))}
+function todoList(todos){return`<ul class="todo">${todos.map(t=>`<li class="${esc(t.status||'')}"><span>${t.status==='completed'?'☑':t.status==='in_progress'?'◐':'☐'}</span><span>${esc(t.status==='in_progress'&&t.activeForm?t.activeForm:t.content||'')}</span></li>`).join('')}</ul>`}
 function toolDetail(name,i){const n=String(name||'');if(i._raw)return`<pre>${esc(clip(i._raw,4000))}</pre>`;
  if(n==='Bash'||n==='PowerShell')return`<pre>$ ${esc(i.command||'')}</pre>${i.description?`<div class="note">${esc(i.description)}</div>`:''}`;
- if(n==='Edit')return diffHtml(i.old_string,i.new_string);
- if(n==='MultiEdit'&&Array.isArray(i.edits))return i.edits.map(e=>diffHtml(e.old_string,e.new_string)).join('');
- if(n==='Write')return`<pre>${esc(clip(i.content||'',4000))}</pre>`;
- if(n==='TodoWrite'&&Array.isArray(i.todos))return`<ul class="todo">${i.todos.map(t=>`<li class="${esc(t.status||'')}">${t.status==='completed'?'☑':t.status==='in_progress'?'◐':'☐'} ${esc(t.content||t.activeForm||'')}</li>`).join('')}</ul>`;
- if(n==='Read'||n==='Glob'||n==='Grep')return'';
+ if(n==='Edit'||n==='MultiEdit'||n==='Write')return diffBlock(editDiff(n,i).lines);
+ if(n==='TodoWrite'&&Array.isArray(i.todos))return todoList(i.todos);
+ if(n==='Read'||n==='Glob'||n==='Grep'||n==='WebSearch'||n==='WebFetch')return'';
  return`<pre>${esc(clip(JSON.stringify(i,null,2),4000))}</pre>`}
-function toolCard(x){const inp=parseInput(x.input),st=x.status||'done',ic=st==='error'?'✗':st==='done'?'✓':'◐',k=x.id||'';
- return`<details class="tool ${st}${x.parent?' sub':''}" data-k="${esc(k)}"${openTools.has(k)?' open':''}><summary><i class="ic">${ic}</i><b>${esc(toolLabel(x.name))}</b><span>${esc(toolSummary(x.name,inp))}</span></summary><div class="tb">${toolDetail(x.name,inp)}${x.output?`<pre class="out">${esc(clip(x.output,6000))}</pre>`:''}</div></details>`}
+function toolCard(x){const inp=parseInput(x.input),n=String(x.name||''),st=x.status||'done',k=x.id||'';
+ if(n==='TodoWrite'&&Array.isArray(inp.todos))return`<div class="tr ${st}"><summary style="display:flex;gap:8px;align-items:center;list-style:none"><span class="dt"></span><b>更新待办</b></summary>${todoList(inp.todos)}</div>`;
+ let extra='';if(n==='Edit'||n==='MultiEdit'||n==='Write'){const d=editDiff(n,inp);extra=`<span class="cnt"><span class="a">+${d.a}</span> <span class="d">−${d.d}</span></span>`}
+ const out=x.output?`<div class="lbl">${st==='error'?'错误':'结果'}</div><pre>${esc(clip(x.output,6000))}</pre>`:'';
+ return`<details class="tr ${st}${x.parent?' sub':''}" data-k="${esc(k)}"${openTools.has(k)?' open':''}><summary><span class="dt"></span><b>${esc(toolLabel(n))}</b><code>${esc(toolSummary(n,inp))}</code>${extra}<span class="chev">▾</span></summary><div class="tb">${toolDetail(n,inp)}${out}</div></details>`}
 
 /* ── messages ── */
-function dur(ms){return ms<1000?ms+' ms':fmtSec(ms/1000)}
-function metaHtml(m,i){const x=m.meta;if(!x||typeof x!=='object')return'';const p=[];
- if(x.model)p.push(esc(shortModel(x.model)));if(x.effort)p.push('强度 '+esc(x.effort));if(x.duration_ms)p.push(dur(x.duration_ms));
- const u=x.usage||{};if(u.output_tokens)p.push(fmtN(u.output_tokens)+' 输出 tok');
- if(typeof x.cost_usd==='number')p.push('$'+x.cost_usd.toFixed(x.cost_usd<.1?4:2));
- if(x.unsolicited)p.push('后台任务完成');
- if(x.interrupted)p.push('<span class="err">已中断</span>');else if(x.ok===false)p.push('<span class="err">出错</span>');
- const tl=Array.isArray(x.timeline)?x.timeline:[],tools=tl.filter(t=>t.type==='tool').length;
- if(!p.length&&!tools)return'';
- const open=exp.has('s'+i);
- let h=`<div class="mf">${p.join(' · ')}${tools?` <button type="button" data-steps="${i}">${open?'收起过程':'查看过程'} · ${tools} 次工具调用</button>`:''}</div>`;
- if(tools)h+=`<div class="steps"${open?'':' hidden'}>${tl.map(t=>t.type==='tool'?toolCard({id:'h'+i+'_'+t.id,name:t.name,input:t.input,output:t.output,status:t.ok===false?'error':'done',parent:t.parent}):`<div class="note">${esc(clip(t.text,400))}</div>`).join('')}</div>`;
- return h}
-function rowMsg(m,p,i){const s=m.sender||'unknown',same=p&&p.sender===s&&p.role!=='system'&&!p.meta&&(new Date(m.timestamp)-new Date(p.timestamp))<3e5;
- if(m.role==='system'||s==='system')return`<div class="row">${gut('you',[])}<div class="b"><span class="who"><span>${esc(m.content||'')}</span></span></div></div>`;
- return`<article class="row${same?' cont':''}" data-i="${i}" title="${clock(m.timestamp)}">${gut(s,mentionsOf(m))}<div class="b" style="--c:${col(s)}"><div class="who"><b>${esc(s)}</b><span>${clock(m.timestamp)}</span><button class="cp" type="button">复制</button></div><div class="md">${formatContent(m.content||'')}</div>${metaHtml(m,i)}</div></article>`}
+const dur=ms=>ms<1000?ms+' ms':fmtSec(ms/1000);
+function metaLine(x){if(!x||typeof x!=='object')return'';const p=[];
+ if(x.model)p.push(esc(shortModel(x.model)));if(x.effort)p.push(esc(x.effort));if(x.duration_ms)p.push(dur(x.duration_ms));
+ const u=x.usage||{};if(u.output_tokens)p.push(fmtN(u.output_tokens)+' tok');if(typeof x.cost_usd==='number')p.push('$'+x.cost_usd.toFixed(x.cost_usd<.1?4:2));
+ if(x.unsolicited)p.push('后台任务');if(x.interrupted)p.push('<span class="err">已中断</span>');else if(x.ok===false)p.push('<span class="err">出错</span>');
+ return p.length?`<div class="mf">${p.join(' · ')}</div>`:''}
+function asstBody(m){const x=m.meta||{},tl=Array.isArray(x.timeline)?x.timeline:[];let lastText=-1;tl.forEach((t,i)=>{if(t.type==='text')lastText=i});
+ const parts=tl.map((t,i)=>t.type==='tool'?toolCard({id:'h'+m.id+'_'+t.id,name:t.name,input:t.input,output:t.output,status:t.ok===false?'error':'done',parent:t.parent}):t.type==='text'&&i!==lastText?`<div class="md">${formatContent(t.text||'')}</div>`:'');
+ parts.push(`<div class="md">${formatContent(m.content||'')}</div>`);return parts.join('')}
+function asstHead(n,extra){return`<div class="hd" style="--c:${col(n)}"><span class="av">${esc(mono(n))}</span><b>${esc(n)}</b>${extra||''}</div>`}
+function rowMsg(m,p,i){const s=m.sender||'unknown';
+ if(m.role==='system'||s==='system')return`<div class="sys">${esc(m.content||'')}</div>`;
+ if(m.role==='agent'||agents[s]&&m.role!=='human')return`<div class="msg asst" data-i="${i}">${asstHead(s,`<span>${clock(m.timestamp)}</span><span class="acts"><button type="button" class="cp">复制</button></span>`)}${asstBody(m)}${metaLine(m.meta)}</div>`;
+ return`<div class="msg user" data-i="${i}"><div>${s!==me?`<div class="who">${esc(s)}</div>`:''}<div class="bub md">${formatContent(m.content||'')}</div></div></div>`}
 
 /* ── approvals ── */
 function aprCard(a,inline){const p=a.payload||{},opts=p.options||['allow_once','deny'],isTool=p.kind==='tool';
- const inp=parseInput(p.input||{}),sum=isTool?toolSummary(p.tool_name,inp):'';
- const title=isTool?`@${a.target_agent} 请求使用 ${toolLabel(p.tool_name)}`:(a.summary||a.action);
- const detail=isTool?(p.tool_name==='Bash'||p.tool_name==='PowerShell'?`<pre>$ ${esc(clip(inp.command||sum,3000))}</pre>`:(toolDetail(p.tool_name,inp)?`<details><summary class="note">查看详情</summary>${toolDetail(p.tool_name,inp)}</details>`:`<small><code>${esc(clip(sum,400))}</code></small>`)):`<small>${esc(a.requester)} 请求执行 <code>${esc(a.action)}</code></small>`;
- const lbl={allow_once:'允许一次',allow_always:'总是允许',deny:'拒绝'};
- const btns=canDecide(a)?opts.map(o=>`<button type="button" class="btn${o==='deny'?' no':o==='allow_always'?' ghost':''} sm" data-d="${o}" data-id="${esc(a.id)}">${lbl[o]||esc(o)}</button>`).join(''):'<small>等待有权限的人审批</small>';
- const where=!inline&&a.thread_id&&a.thread_id!==cur?`<small>对话：${esc((threads[a.thread_id]||{}).topic||a.thread_id)} <button type="button" class="more" data-goto="${esc(a.thread_id)}">前往</button></small>`:'';
- return`<div class="apr"><div class="ad"><strong>${esc(title)}</strong>${p.description&&isTool?`<small>${esc(p.description)}</small>`:''}${p.reason?`<div class="why">⚠ ${esc(p.reason)}</div>`:''}${detail}${where}</div><div class="ab">${btns}</div></div>`}
-function inlineApprovalAgents(){return new Set(names().filter(n=>liveFor(n)))}
-function renderDec(){const inl=inlineApprovalAgents();
- $('dec').innerHTML=apprs.filter(a=>a.status==='pending'&&!(a.thread_id===cur&&inl.has(a.target_agent))).slice(0,6).map(a=>aprCard(a,false)).join('')}
+ const inp=parseInput(p.input||{}),n=p.tool_name||'';
+ const verb={Bash:'运行命令',PowerShell:'运行命令',Edit:'修改文件',MultiEdit:'修改文件',Write:'写入文件',Read:'读取文件',WebFetch:'访问网页',WebSearch:'搜索网络',Glob:'查找文件',Grep:'搜索内容'}[n]||('使用 '+toolLabel(n));
+ const title=isTool?`${esc(a.target_agent)} 想要${verb}`:esc(a.summary||a.action);
+ let detail='';if(isTool){if(n==='Bash'||n==='PowerShell')detail=`<pre class="pre">$ ${esc(clip(inp.command||'',3000))}</pre>`;else if(n==='Edit'||n==='MultiEdit'||n==='Write')detail=`<div class="note">${esc(inp.file_path||'')}</div>${diffBlock(editDiff(n,inp).lines)}`;else detail=`<pre class="pre">${esc(clip(toolSummary(n,inp),1200))}</pre>`}
+ else detail=`<div class="note">${esc(a.requester)} 请求执行 ${esc(a.action)}</div>`;
+ const lbl={allow_once:'允许',allow_always:'总是允许（此命令/文件）',deny:'拒绝'},key={allow_once:'1',allow_always:'2',deny:'3'};
+ const btns=canDecide(a)?opts.map(o=>`<button type="button" class="btn sm${o==='allow_once'?' pri':o==='deny'?' no':''}" data-d="${o}" data-id="${esc(a.id)}">${lbl[o]||esc(o)}${inline?`<kbd>${key[o]||''}</kbd>`:''}</button>`).join(''):'<span class="note">等待有权限的人审批</span>';
+ const where=!inline&&a.thread_id&&a.thread_id!==cur?`<div class="where">对话：${esc((threads[a.thread_id]||{}).topic||a.thread_id)} · <button type="button" class="more" data-goto="${esc(a.thread_id)}">前往</button></div>`:'';
+ return`<div class="apr"><div class="at">${title}${p.description&&isTool?` <small>· ${esc(p.description)}</small>`:''}</div>${p.reason?`<div class="why">⚠ ${esc(p.reason)}</div>`:''}${detail}<div class="ab">${btns}</div>${where}</div>`}
+function renderDec(){const live=new Set(names().filter(liveFor));
+ $('dec').innerHTML=apprs.filter(a=>a.status==='pending'&&!(a.thread_id===cur&&live.has(a.target_agent))).slice(0,3).map(a=>aprCard(a,false)).join('')}
 
 /* ── live runs ── */
 function runFor(agent,tid,rid){let r=runs[agent];if(!r||r.thread_id!==tid||(rid&&r.run_id&&r.run_id!==rid)){r=runs[agent]={agent,thread_id:tid,run_id:rid||'',items:[],started:Date.now()}}if(rid&&!r.run_id)r.run_id=rid;return r}
@@ -100,98 +104,131 @@ const findTool=(r,id)=>r.items.find(x=>x.t==='tool'&&x.id===id);
 function applyEvent(agent,tid,rid,ev){const r=runFor(agent,tid,rid),it=r.items,last=it[it.length-1];
  switch(ev.kind){
   case'text':if(last&&last.t==='text')last.v+=ev.delta||'';else it.push({t:'text',v:ev.delta||''});break;
-  case'thinking_start':it.push({t:'think',v:'',k:'think_'+rid+'_'+it.length});break;
-  case'thinking':if(last&&last.t==='think')last.v+=ev.delta||'';else it.push({t:'think',v:ev.delta||'',k:'think_'+rid+'_'+it.length});break;
+  case'thinking_start':it.push({t:'think',v:'',k:'th_'+rid+'_'+it.length,s:Date.now()});break;
+  case'thinking':if(last&&last.t==='think')last.v+=ev.delta||'';else it.push({t:'think',v:ev.delta||'',k:'th_'+rid+'_'+it.length,s:Date.now()});break;
   case'tool_pending':if(!findTool(r,ev.id))it.push({t:'tool',id:ev.id,name:ev.name,status:'pending'});break;
   case'tool_start':{let x=findTool(r,ev.id);if(!x){x={t:'tool',id:ev.id};it.push(x)}Object.assign(x,{name:ev.name||x.name,input:ev.input,status:'running',parent:ev.parent});break}
   case'tool_end':{let x=findTool(r,ev.id);if(!x){x={t:'tool',id:ev.id,name:ev.name};it.push(x)}x.status=ev.is_error?'error':'done';x.output=ev.output;break}
   case'notice':it.push({t:'note',v:ev.text||''});break;
   case'session':r.session=ev;break;
   case'result':r.done=true;break}
- if(it.length>500)it.splice(0,it.length-500);
+ for(const x of it)if(x.t==='think'&&x!==it[it.length-1]&&!x.e)x.e=Date.now();
+ if(it.length>600)it.splice(0,it.length-600);
  if(tid===cur)scheduleLive()}
-function liveFor(n){const a=agents[n];const w=a&&a.online?a.working:null;const r=runs[n];return(w&&w.thread_id===cur&&cur)||(r&&r.thread_id===cur&&cur&&!r.finished)}
-function itemHtml(x,i,r){if(x.t==='text')return`<div class="md${i===r.items.length-1&&!r.done?' cursor':''}">${formatContent(x.v)}</div>`;
- if(x.t==='think')return`<details class="think" data-k="${esc(x.k)}"${openTools.has(x.k)?' open':''}><summary>思考过程${x.v?` · ${fmtN(x.v.length)} 字`:''}</summary><pre>${esc(x.v)}</pre></details>`;
- if(x.t==='tool')return toolCard(x);if(x.t==='note')return`<div class="note">· ${esc(x.v)}</div>`;return''}
-function liveCard(n){const a=agents[n]||{},w=(a.online&&a.working)||{},r=runs[n]&&runs[n].thread_id===cur?runs[n]:null;
- const started=r?r.started:(Date.parse(w.started_at||'')||Date.now());const el=Math.max(0,(Date.now()-started)/1000);
- const running=r&&[...r.items].reverse().find(x=>x.t==='tool'&&(x.status==='running'||x.status==='pending'));
+function liveFor(n){const a=agents[n];const w=a&&a.online?a.working:null;const r=runs[n];return!!cur&&((w&&w.thread_id===cur)||(r&&r.thread_id===cur&&!r.finished))}
+function itemHtml(x,i,r){if(x.t==='tool'&&x.name==='TodoWrite'&&!r.done)return`<div class="tr done"><summary style="display:flex;gap:8px;align-items:center;list-style:none"><span class="dt"></span><b>更新待办</b><code>见输入框上方</code></summary></div>`;if(x.t==='text')return`<div class="md${i===r.items.length-1&&!r.done?' cursor':''}">${formatContent(x.v)}</div>`;
+ if(x.t==='think'){const secs=Math.max(1,Math.round(((x.e||Date.now())-x.s)/1000));return`<details class="think" data-k="${esc(x.k)}"${openTools.has(x.k)?' open':''}><summary>✻ ${x.e?`思考了 ${secs} 秒`:'思考中…'}</summary><pre>${esc(x.v)}</pre></details>`}
+ if(x.t==='tool')return toolCard(x);if(x.t==='note')return`<div class="note">${esc(x.v)}</div>`;return''}
+function liveState(n){const a=agents[n]||{},w=(a.online&&a.working)||{},r=runs[n]&&runs[n].thread_id===cur?runs[n]:null;
  const pend=apprs.filter(p=>p.status==='pending'&&p.thread_id===cur&&p.target_agent===n);
- const st=w.state==='queued'?'排队中':pend.length?'等待你的审批':running?`正在运行 ${toolLabel(running.name)}`:(w.tool&&w.tool.name?`正在运行 ${toolLabel(w.tool.name)}`:'正在思考');
- let body=r?r.items.map((x,i)=>itemHtml(x,i,r)).join(''):(w.preview?`<div class="md cursor">${formatContent(w.preview)}</div>`:'');
- return`<div class="row live" data-agent="${esc(n)}">${gut(n,[],1)}<div class="b" style="--c:${col(n)}"><div class="who livebar"><b>${esc(n)}</b><span>${st} · ${fmtSec(el)}</span><button type="button" class="btn no sm stop" data-stop="${esc(n)}">停止</button></div>${body}${pend.map(p=>aprCard(p,true)).join('')}</div></div>`}
+ const running=r&&[...r.items].reverse().find(x=>x.t==='tool'&&(x.status==='running'||x.status==='pending'));
+ const thinking=r&&r.items.length&&r.items[r.items.length-1].t==='think';
+ const act=w.state==='queued'?'排队中':pend.length?'等待你的审批':running?`正在运行 ${toolLabel(running.name)}`:thinking?'正在思考':(w.tool&&w.tool.name?`正在运行 ${toolLabel(w.tool.name)}`:r&&r.items.length?'正在输出':'正在思考');
+ const started=Date.parse(w.started_at||'')||(r?r.started:Date.now());
+ return{a,w,r,pend,act,el:Math.max(0,(Date.now()-started)/1000)}}
+function liveCard(n){const s=liveState(n);
+ const body=s.r?s.r.items.map((x,i)=>itemHtml(x,i,s.r)).join(''):(s.w.preview?`<div class="md cursor">${formatContent(s.w.preview)}</div>`:'<div class="md cursor"></div>');
+ return`<div class="msg asst live" data-agent="${esc(n)}">${asstHead(n,`<span>${esc(s.act)}</span>`)}${body}${s.pend.map(p=>aprCard(p,true)).join('')}</div>`}
 function scheduleLive(){if(liveQueued)return;liveQueued=true;requestAnimationFrame(()=>{liveQueued=false;renderLive()})}
-function renderLive(){const f=$('feed'),near=f.scrollHeight-f.scrollTop-f.clientHeight<160;f.querySelectorAll('.live').forEach(e=>e.remove());
- if(cur)names().filter(liveFor).forEach(n=>f.insertAdjacentHTML('beforeend',liveCard(n)));
- if(near)f.scrollTop=f.scrollHeight;renderStop()}
+function renderLive(){const f=$('feed'),c=f.querySelector('.col');if(!c){renderDock();return}const near=f.scrollHeight-f.scrollTop-f.clientHeight<200;
+ c.querySelectorAll('.live').forEach(e=>e.remove());if(cur)names().filter(liveFor).forEach(n=>c.insertAdjacentHTML('beforeend',liveCard(n)));
+ if(near)f.scrollTop=f.scrollHeight;renderDock()}
 setInterval(()=>{if(cur&&names().some(liveFor))scheduleLive()},1000);
 
-/* ── rail / roster / header ── */
-const plain=t=>String(t||'').replace(/```[\s\S]*?```/g,'[代码块]').replace(/[`*#>_]/g,'').replace(/\s+/g,' ').trim();
-function weave(t){const ps=(t.participants||[]).filter(p=>agents[p]).slice(0,6),ls=t.last_message&&t.last_message.sender;
- return`<svg class="wv" width="52" height="28" aria-hidden="true">${ps.map((p,i)=>`<line x1="${i*8+4}" x2="${i*8+4}" y1="0" y2="28" style="stroke:${col(p)}"/>`).join('')}${ps.includes(ls)?`<circle cx="${ps.indexOf(ls)*8+4}" cy="14" r="3.6" style="fill:${col(ls)}"/>`:''}</svg>`}
-function renderRail(){const q=$('ts').value.trim().toLowerCase();
- const l=Object.values(threads).sort((a,b)=>(b.last_activity||'').localeCompare(a.last_activity||'')).filter(t=>!q||`${t.topic||''} ${(t.participants||[]).join(' ')} ${(t.last_message&&t.last_message.preview)||''}`.toLowerCase().includes(q));
- $('tl').innerHTML=l.map(t=>{const u=unread[t.id],w=Object.values(agents).some(a=>a.online&&a.working&&a.working.thread_id===t.id),lm=t.last_message,ap=apprs.some(a=>a.status==='pending'&&a.thread_id===t.id);
-  return`<button type="button" class="ti ${t.id===cur?'on':''}" data-t="${esc(t.id)}">${weave(t)}<span class="tx"><b>${esc(t.topic||t.id)}</b><small>${lm?esc(lm.sender+': '+plain(lm.preview)):'暂无消息'}</small></span><span class="mt">${ago(t.last_activity)}${ap?'<i class="ap" title="待审批">!</i>':u?`<i class="un">${u}</i>`:w?'<i class="wk" title="执行中"></i>':t.is_closed?'<em>已关闭</em>':''}</span></button>`}).join('')||`<p class="hint" style="padding:10px">${q?'没有匹配的对话':'暂无对话，发送消息即可创建'}</p>`;
- $('tk').hidden=!canControl();$('who').textContent=me}
-function usageText(a){const w=a&&a.usage&&a.usage.windows;if(!w)return'';const p=[];if(w.five_hour&&w.five_hour.utilization!=null)p.push('5h '+Math.round(w.five_hour.utilization*100)+'%');if(w.seven_day&&w.seven_day.utilization!=null)p.push('7d '+Math.round(w.seven_day.utilization*100)+'%');return p.join(' ')}
-function renderRoster(){$('roster').innerHTML=names().map(n=>{const a=agents[n],u=usageText(a);return`<button type="button" class="chip ${a.online?'':'off'}" data-n="${esc(n)}" style="--c:${col(n)}" title="${esc(prof(n).region)}${u?' · 额度 '+esc(u):''}"><i></i>${esc(n)}${a.online&&a.working?` <small>${a.working.state==='queued'?'排队':'执行中'}</small>`:''}${u?` <small>${esc(u)}</small>`:''}</button>`}).join('')||'<span class="who"><span>等待节点接入…</span></span>';
- const on=names().filter(n=>agents[n].online).length;$('conn').textContent=ws&&ws.readyState===1?`在线 ${on}/${names().length}`:(ws&&ws.readyState===0?'连接中…':'重连中…');renderTargets()}
-function subline(){const c=tinfo.message_count!=null?tinfo.message_count:msgs.length;const r=tinfo.max_rounds?`第 ${tinfo.round_count}/${tinfo.max_rounds} 轮`:'';
- $('sub').textContent=cur?[`${c} 条消息`,r,fileCount?`${fileCount} 个文件`:''].filter(Boolean).join(' · '):'选择或新建一个对话';
- document.title=cur?$('title').textContent+' | AgentLoom':'AgentLoom'}
-function head(){subline();$('acts').hidden=!cur;$('cls').textContent=closed?'重开':'关闭';$('filb').textContent=fileCount?`文件 (${fileCount})`:'文件';$('in').disabled=!!(cur&&closed);$('in').placeholder=cur&&closed?'当前对话已关闭，重开后可继续发送。':PH;renderCfgSum()}
-function render(){head();renderRoster();renderRail();renderDec();if(!cur||!msgs.length)renderFeed();else renderLive()}
+/* ── sidebar ── */
+const plain=t=>String(t||'').replace(/```[\s\S]*?```/g,'[代码]').replace(/[`*#>_]/g,'').replace(/\s+/g,' ').trim();
+function renderSide(){const q=$('ts').value.trim().toLowerCase();
+ const l=Object.values(threads).sort((a,b)=>(b.last_activity||'').localeCompare(a.last_activity||'')).filter(t=>!q||`${t.topic||''} ${t.project||''} ${(t.participants||[]).join(' ')} ${(t.last_message&&t.last_message.preview)||''}`.toLowerCase().includes(q));
+ const groups=new Map();for(const t of l){const g=t.project||'';if(!groups.has(g))groups.set(g,[]);groups.get(g).push(t)}
+ const keys=[...groups.keys()].sort((a,b)=>(a===''?1:0)-(b===''?1:0)||(groups.get(b)[0].last_activity||'').localeCompare(groups.get(a)[0].last_activity||''));
+ const row=t=>{const w=Object.values(agents).some(a=>a.online&&a.working&&a.working.thread_id===t.id),ap=apprs.some(a=>a.status==='pending'&&a.thread_id===t.id),u=unread[t.id];
+  return`<button type="button" class="ti ${t.id===cur?'on':''}" data-t="${esc(t.id)}" title="${esc(t.topic||t.id)}">${ap?'<span class="st ap" title="待审批"></span>':w?'<span class="st run" title="运行中"></span>':u?'<span class="st un" title="有新消息"></span>':''}<b>${esc(t.topic||t.id)}</b><em>${t.is_closed?'已关闭':ago(t.last_activity)}</em></button>`};
+ $('tl').innerHTML=keys.map(g=>{const items=groups.get(g),open=!collapsedGroups.has(g);if(keys.length===1&&g==='')return items.map(row).join('');
+  return`<div class="grp"><button type="button" class="gh" data-grp="${esc(g)}">${open?'▾':'▸'} ${esc(g||'未归类')}<small>${items.length}</small></button>${open?items.map(row).join(''):''}</div>`}).join('')||`<p class="hint" style="padding:8px 12px">${q?'没有匹配的对话':'还没有对话'}</p>`;
+ $('tk').hidden=!canControl();$('who').textContent='☺ '+me;
+ $('agents').innerHTML=names().map(n=>{const a=agents[n],u=usageText(a);return`<button type="button" class="ag ${a.online?'':'off'}" data-n="${esc(n)}" style="--c:${col(n)}" title="${esc(prof(n).region)}${u?' · 额度 '+esc(u):''}"><i></i>${esc(n)}${u?` <small>${esc(u)}</small>`:''}</button>`}).join('');
+ const on=names().filter(n=>agents[n].online).length;$('conn').textContent=ws&&ws.readyState===1?'':(ws&&ws.readyState===0?'连接中…':'重连中…');
+ document.title=(cur?($('title').textContent+' · '):'')+'AgentLoom'+(on?'':' (无节点在线)')}
+function usageText(a){const w=a&&a.usage&&a.usage.windows;if(!w)return'';const p=[];if(w.five_hour&&w.five_hour.utilization!=null)p.push('5h '+Math.round(w.five_hour.utilization*100)+'%');if(w.seven_day&&w.seven_day.utilization!=null)p.push('7d '+Math.round(w.seven_day.utilization*100)+'%');return p.join(' · ')}
 
-/* ── feed ── */
-function renderFeed(force){const f=$('feed'),near=f.scrollHeight-f.scrollTop-f.clientHeight<100;let h='';
- if(!cur){const q=[],on=names().filter(n=>agents[n].online);
-  if(on.length>1)q.push([`全节点巡检 (${on.length})`,on.map(n=>'@'+n).join(' ')+' 请各自报告当前主机名、负载与可用磁盘空间（不要@其他人）。']);
-  on.slice(0,3).forEach(n=>q.push([`检查 ${n}`,`@${n} 请检查当前服务状态、资源占用及最近日志。`]));
-  if(!names().length)h=`<div class="intro"><h2>接入你的第一个节点</h2><p>节点是运行 AgentLoom Worker 的主机。先签发 worker 凭证，再在目标主机上启动 Worker（Claude Code 推荐 <code class="inline-code">--adapter claude</code>）。</p>${canControl()?'<p style="margin-top:14px"><button type="button" class="btn" data-opentk>签发 Worker 凭证</button></p>':'<p class="hint">请联系管理员签发 Worker 凭证。</p>'}</div>`;
-  else h=`<div class="intro"><h2>新对话</h2><p>在下方选择发给谁，直接输入即可；也可以用 @节点 同时派给多个节点。可以拖入文件、粘贴截图。</p></div>`+
-   names().map(n=>{const a=agents[n],u=usageText(a);return`<div class="row node" data-n="${esc(n)}">${gut(n,[])}<div class="b" style="--c:${col(n)}"><div class="who"><b>${esc(n)}</b><span>${a.online?(a.working?'执行中':'在线'):'离线'}${u?' · '+esc(u):''}</span>${canControl()?`<button type="button" class="btn ghost sm cp" data-rs="${esc(n)}" ${a.online?'':'disabled'}>重启</button>`:''}</div><p>${esc(prof(n).region)} · ${a.total_replies??0} 次回复${capsOf(n)?' · 支持会话设置':''}</p></div></div>`}).join('')+
-   `<div class="qt">${q.map(x=>`<button type="button" class="chip" data-q="${esc(x[1])}" style="--c:var(--ink)">${esc(x[0])}</button>`).join('')}</div>`}
- else h=(hasMore?'<p class="hint" style="text-align:center;padding:6px">向上滚动加载更早的消息</p>':'')+msgs.map((m,i)=>rowMsg(m,msgs[i-1],i)).join('');
- const fresh0=fresh;f.className=fresh?'first':'';f.innerHTML=h;fresh=false;if(!fresh0){const r=f.querySelectorAll('article.row');if(r.length)r[r.length-1].classList.add('nw')}
- f.querySelectorAll('article .md').forEach(e=>{if(e.scrollHeight>560){const i=e.closest('.row').dataset.i,b=document.createElement('button');b.type='button';b.className='more';if(!exp.has(i))e.classList.add('clip');b.textContent=exp.has(i)?'收起':'展开全文';b.onclick=()=>{const c=e.classList.toggle('clip');c?exp.delete(i):exp.add(i);b.textContent=c?'展开全文':'收起'};e.after(b)}});
- renderLive();if(force||near){f.scrollTop=f.scrollHeight;$('jump').hidden=true}else if(cur)$('jump').hidden=false}
+/* ── header / feed ── */
+function head(){$('app').classList.toggle('home',!cur);['setb','cls','del'].forEach(id=>$(id).hidden=!cur);$('cls').textContent=closed?'重开':'关闭';$('filb').textContent=fileCount?`文件 ${fileCount}`:'文件';
+ $('title').textContent=cur?(tinfo.topic||(threads[cur]||{}).topic||'对话'):'新对话';
+ const c=tinfo.message_count!=null?tinfo.message_count:msgs.length;$('sub').textContent=cur?[`${c} 条消息`,tinfo.project?`项目 ${tinfo.project}`:'',tinfo.max_rounds?`第 ${tinfo.round_count}/${tinfo.max_rounds} 轮`:''].filter(Boolean).join(' · '):'';
+ $('in').disabled=!!(cur&&closed);renderPills();renderSide()}
+function render(){head();renderDec();renderFeed()}
+function heroHtml(){const on=names().filter(n=>agents[n].online),h=new Date().getHours(),g=h<6?'夜深了':h<12?'早上好':h<18?'下午好':'晚上好';
+ const sug=[['检查服务器状态','请检查当前服务器的资源占用、运行中的服务和最近的错误日志。'],['解释一个项目','帮我梳理当前工作目录里的项目结构，说明各部分的作用。'],['写一个脚本','帮我写一个脚本：'],['排查一个问题','帮我排查这个问题：']];
+ if(!names().length)return`<div class="hero"><h1><i>✻</i> ${g}，${esc(me)}</h1><p>还没有节点接入。先签发 worker 凭证，再在目标主机运行 <code class="inline-code">agentloom worker --adapter claude</code>。</p>${canControl()?'<div class="sugg"><button type="button" data-opentk>签发凭证</button></div>':''}</div>`;
+ return`<div class="hero"><h1><i>✻</i> ${g}，${esc(me)}</h1><p>${on.length?`${on.length} 个节点在线 · 默认发给 ${esc(tgtAgent()||on[0])}`:'当前没有节点在线'}</p><div class="sugg">${sug.map(s=>`<button type="button" data-q="${esc(s[1])}">${esc(s[0])}</button>`).join('')}</div></div>`}
+function renderFeed(force){const f=$('feed');
+ if(!cur){f.innerHTML=heroHtml();renderDock();return}
+ const near=f.scrollHeight-f.scrollTop-f.clientHeight<120;
+ f.innerHTML=`<div class="col">${hasMore?'<p class="note" style="text-align:center">向上滚动加载更早的消息</p>':''}${msgs.map((m,i)=>rowMsg(m,msgs[i-1],i)).join('')}</div>`;
+ renderLive();if(force||near){f.scrollTop=f.scrollHeight;$('jump').hidden=true}else $('jump').hidden=false}
 async function loadOlder(){if(!cur||!hasMore||loadingOlder||!msgs.length)return;loadingOlder=true;const f=$('feed'),h0=f.scrollHeight,my=seq;
  const r=await jfetch(`/api/threads/${encodeURIComponent(cur)}?limit=100&before=${encodeURIComponent(msgs[0].id)}`);
  if(my===seq&&r.ok){msgs=[...(r.data.messages||[]),...msgs];hasMore=!!r.data.has_more;renderFeed();f.scrollTop=f.scrollHeight-h0}loadingOlder=false}
-
-async function select(id){const my=++seq;cur=id;unread[id]=0;pendingNew=false;msgs=[];tinfo={};tset={};$('app').classList.remove('open');renderRail();$('feed').innerHTML='<p class="intro hint">正在加载对话…</p>';
+async function select(id){const my=++seq;cur=id;unread[id]=0;pendingNew=false;msgs=[];tinfo=threads[id]||{};tset={};hasMore=false;$('app').classList.remove('open');head();$('feed').innerHTML='<div class="col"><p class="note" style="text-align:center;margin-top:30px">加载中…</p></div>';
  const r=await jfetch('/api/threads/'+encodeURIComponent(id)+'?limit=150');if(my!==seq)return;if(!r.ok){toast('加载对话失败：'+errOf(r));return}const d=r.data;
- msgs=d.messages||[];hasMore=!!d.has_more;tinfo=d;tset=d.settings||{};fileCount=(d.artifacts||[]).length;closed=!!d.is_closed;$('title').textContent=d.topic||id;fresh=true;head();renderTargets();renderDec();renderFeed(true)}
-function home(){cur=null;msgs=[];tinfo={};tset={};fileCount=0;closed=false;hasMore=false;seq++;$('title').textContent='新对话';$('app').classList.remove('open');fresh=true;head();renderRail();renderTargets();renderDec();renderFeed()}
+ msgs=d.messages||[];hasMore=!!d.has_more;tinfo=d;tset=d.settings||{};fileCount=(d.artifacts||[]).length;closed=!!d.is_closed;$('tgt').dataset.ready='';$('tgt').dataset.user='';head();renderDec();renderFeed(true);if(!isMobile())$('in').focus()}
+function home(){cur=null;msgs=[];tinfo={};tset={};fileCount=0;closed=false;hasMore=false;seq++;$('app').classList.remove('open');$('tgt').dataset.ready='';$('tgt').dataset.user='';head();renderDec();renderFeed();if(!isMobile())$('in').focus()}
 
 /* ── composer ── */
-function defaultTarget(){if(cur){const saved=localStorage.getItem('agentloom_tgt_'+cur);if(saved!==null)return saved;for(let i=msgs.length-1;i>=0;i--){if(agents[msgs[i].sender])return msgs[i].sender}
+function defaultTarget(){if(cur){const saved=localStorage.getItem('agentloom_tgt_'+cur);if(saved&&agents[saved])return saved;for(let i=msgs.length-1;i>=0;i--){if(agents[msgs[i].sender])return msgs[i].sender}
   const p=(threads[cur]||{}).participants||[];const a=p.find(x=>agents[x]);if(a)return a}
  const g=localStorage.getItem('agentloom_tgt');if(g&&agents[g])return g;const on=names().filter(n=>agents[n].online);return on.find(capsOf)||on[0]||''}
 const tgtAgent=()=>$('tgt').value;
-function renderTargets(){const s=$('tgt'),v=s.dataset.ready?s.value:defaultTarget(),list=names();
- s.innerHTML=`<option value="">（用 @ 指定）</option>`+list.map(n=>`<option value="${esc(n)}">${esc(n)}${agents[n].online?'':'（离线）'}</option>`).join('');
- s.value=list.includes(v)?v:'';s.dataset.ready='';renderCfgSum()}
-function renderCfgSum(){const n=tgtAgent(),c=capsOf(n);if(!n||!c){$('cfgsum').textContent='';$('setb2').hidden=!c;return}$('setb2').hidden=false;
- const s=(cur?tset[n]:newSettings[n])||{},d=c.defaults||{};const m=s.model||d.model||'默认模型',e=s.effort||d.effort,pm=s.permission_mode||d.permission_mode;
- $('cfgsum').textContent=[shortModel(m),e?'强度 '+e:'',pm?modeLabel(c,pm):'',s.cwd?'📁 '+s.cwd:''].filter(Boolean).join(' · ')}
-function renderAtts(){$('atts').innerHTML=atts.map(a=>`<span class="att ${a.status}" title="${esc(a.err||a.name)}"><span>${esc(a.name)}</span><small>${a.status==='uploading'?Math.floor(100*a.done/Math.max(1,a.size))+'%':a.status==='error'?'失败':fmt(a.size)}</small><button type="button" data-rmatt="${a.key}" aria-label="移除">×</button>${a.status==='uploading'?`<i class="bar" style="width:${Math.floor(100*a.done/Math.max(1,a.size))}%"></i>`:''}</span>`).join('')}
-function renderStop(){$('stop').hidden=!(cur&&names().some(n=>{const a=agents[n];return a&&a.online&&a.working&&a.working.thread_id===cur}))}
+const curSettings=n=>(cur?tset[n]:newSettings[n])||{};
+function renderPills(){const s=$('tgt'),list=names(),v=s.dataset.ready&&(s.value||s.dataset.user)?s.value:defaultTarget();
+ s.innerHTML=`<option value="">@ 指定</option>`+list.map(n=>`<option value="${esc(n)}">${agents[n].online?'●':'○'} ${esc(n)}</option>`).join('');s.value=list.includes(v)?v:'';s.dataset.ready='1';
+ const n=s.value,c=capsOf(n),cs=curSettings(n),d=(c&&c.defaults)||{};
+ const fill=(id,opts,val,def)=>{const el=$(id);el.hidden=!c;if(!c)return;el.innerHTML=opts.map(o=>`<option value="${esc(o.id)}">${esc(o.label)}</option>`).join('');el.value=opts.some(o=>o.id===val)?val:'';if(!el.value&&!opts.some(o=>o.id===''))el.value=def||opts[0].id};
+ if(c){const models=[{id:'',label:'模型：默认'+(d.model?`（${shortModel(d.model)}）`:'')},...(c.models||[]).filter(m=>m.id)];if(cs.model&&!models.some(m=>m.id===cs.model))models.push({id:cs.model,label:cs.model});
+  fill('pm',models,cs.model||'');fill('pe',[{id:'',label:'强度：默认'+(d.effort?`（${d.effort}）`:'')},...(c.efforts||[]).map(e=>({id:e,label:'强度：'+effortLabel(e)}))],cs.effort||'');
+  fill('pp',[{id:'',label:'权限：'+(d.permission_mode?modeLabel(c,d.permission_mode):'默认')},...(c.permission_modes||[]).map(m=>({id:m.id,label:'权限：'+m.label}))],cs.permission_mode||'')}
+ else['pm','pe','pp'].forEach(id=>$(id).hidden=true);
+ $('in').placeholder=cur&&closed?'对话已关闭，重开后可继续。':n?`给 ${n} 发消息…`:'输入消息，用 @节点 指定接收者…'}
+async function applySetting(k,v){const n=tgtAgent();if(!n)return;
+ if(!cur){newSettings[n]={...(newSettings[n]||{}),[k]:v};if(!v)delete newSettings[n][k];renderPills();return}
+ const r=await jfetch(`/api/threads/${encodeURIComponent(cur)}/settings`,{method:'PUT',headers:jh,body:JSON.stringify({agent:n,settings:{[k]:v}})});
+ if(r.ok){tset[n]=r.data.settings;renderPills();toast('已切换：'+({model:'模型',effort:'推理强度',permission_mode:'权限模式',cwd:'工作目录'}[k]||k)+' → '+(v||'默认'))}else toast('设置失败：'+errOf(r))}
+function cycleMode(){const n=tgtAgent(),c=capsOf(n);if(!c)return;const order=['manual','acceptEdits','yolo','plan'].filter(id=>(c.permission_modes||[]).some(m=>m.id===id));
+ const curMode=curSettings(n).permission_mode||(c.defaults||{}).permission_mode||'manual';const next=order[(order.indexOf(curMode)+1)%order.length];applySetting('permission_mode',next)}
+function renderAtts(){$('atts').innerHTML=atts.map(a=>`<span class="att ${a.status}" title="${esc(a.err||a.name)}"><span>${esc(a.name)}</span><small>${a.status==='uploading'?Math.floor(100*a.done/Math.max(1,a.size))+'%':a.status==='error'?'失败':fmt(a.size)}</small><button type="button" data-rmatt="${a.key}" aria-label="移除">×</button>${a.status==='uploading'?`<i class="bar" style="width:${Math.floor(100*a.done/Math.max(1,a.size))}%"></i>`:''}</span>`).join('');renderDock()}
+function workingHere(){return cur?names().filter(n=>{const a=agents[n];return a&&a.online&&a.working&&a.working.thread_id===cur}):[]}
+function renderDock(){const w=workingHere(),typed=$('in').value.trim()||atts.length;const b=$('send');
+ const stopMode=w.length&&!typed;b.classList.toggle('stop',!!stopMode);b.textContent=stopMode?'■':'↑';b.title=stopMode?'停止 (Esc)':'发送 (Enter)';b.disabled=!stopMode&&!typed;
+ const st=$('status');if(w.length){const s=liveState(w[0]);st.hidden=false;st.innerHTML=`<span class="sp">✻</span><span>${esc(w[0])} ${esc(s.act)}…</span><small>${fmtSec(s.el)} · Esc 停止${w.length>1?` · 另有 ${w.length-1} 个节点在运行`:''}</small>`}else st.hidden=true;
+ let todos=null;const r=w.length&&runs[w[0]]&&runs[w[0]].thread_id===cur?runs[w[0]]:null;if(r)for(const x of r.items)if(x.t==='tool'&&x.name==='TodoWrite'){const i=parseInput(x.input);if(Array.isArray(i.todos))todos=i.todos}
+ const td=$('todos');if(todos&&todos.some(t=>t.status!=='completed')){td.hidden=false;td.innerHTML=todoList(todos)}else td.hidden=true}
+const COMMANDS=[['/clear','清空当前 Agent 在本对话的上下文（新会话）'],['/model','切换模型，例如 /model opus'],['/effort','推理强度 low|medium|high|xhigh|max'],['/mode','权限模式 manual|acceptEdits|yolo|plan|auto|dontAsk'],['/cwd','工作目录，例如 /cwd /root/project'],['/project','把对话归到某个项目'],['/stop','停止正在运行的任务'],['/rename','重命名对话'],['/files','打开文件'],['/memory','共享记忆'],['/settings','更多会话设置'],['/search','搜索全部消息'],['/new','新建对话'],['/help','查看所有命令']];
+async function runCommand(t){const [c,...rest]=t.trim().split(/\s+/);const arg=rest.join(' ').trim();const n=tgtAgent();
+ switch(c){
+  case'/clear':if(!cur||!n)return toast('请先进入对话并选择节点');{const r=await jfetch(`/api/threads/${encodeURIComponent(cur)}/reset_session`,{method:'POST',headers:jh,body:JSON.stringify({agent:n})});toast(r.ok?`已为 ${n} 开启新会话`:'失败：'+errOf(r))}return;
+  case'/model':return applySetting('model',arg);case'/effort':return applySetting('effort',arg);case'/mode':return applySetting('permission_mode',arg);case'/cwd':return applySetting('cwd',arg);
+  case'/project':if(!cur){newSettings['']={project:arg};return toast('将在发送第一条消息时生效')}{const r=await jfetch(`/api/threads/${encodeURIComponent(cur)}/settings`,{method:'PUT',headers:jh,body:JSON.stringify({agent:'',settings:{project:arg}})});toast(r.ok?'已归入项目 '+(arg||'未归类'):'失败')}return;
+  case'/stop':return interrupt();case'/rename':return rename(arg);case'/files':return openFiles();case'/memory':return openMem();case'/settings':return openSettings();case'/search':return openSearch();case'/new':return home();
+  case'/help':return toast(COMMANDS.map(x=>x[0]).join('  '));default:toast('未知命令：'+c+'（输入 /help 查看）')}}
 function send(){const i=$('in');let t=i.value.trim();const ready=atts.filter(a=>a.status==='done');
- if(atts.some(a=>a.status==='uploading'))return toast('附件仍在上传，请稍候');
- if(!t&&!ready.length)return;if(!ws||ws.readyState!==1)return toast('尚未连接到 Hub');
- const tg=tgtAgent();const hasMention=[...t.matchAll(/(?:^|[^\w.-])@([\w-]+)/g)].some(m=>agents[m[1]]);
- if(!hasMention&&tg)t=`@${tg} `+t;
+ if(!t&&!ready.length&&workingHere().length)return interrupt();
+ if(/^\/[a-z]+/.test(t)&&!ready.length){i.value='';autosize();$('ac').hidden=true;runCommand(t);return}
+ if(atts.some(a=>a.status==='uploading'))return toast('附件仍在上传');
+ if(!t&&!ready.length)return;if(!ws||ws.readyState!==1)return toast('尚未连接到服务器');
+ const tg=tgtAgent();const hasMention=[...t.matchAll(/(?:^|[^\w.-])@([\w-]+)/g)].some(m=>agents[m[1]]);if(!hasMention&&tg)t=`@${tg} `+t;
+ if(!hasMention&&!tg)return toast('请选择发给谁，或用 @节点 指定');
  if(ready.length)t+=(t?'\n\n':'')+ready.map(a=>`[附件] ${a.art.filename} (${fmt(a.art.size_bytes)}, ${a.art.id})`).join('\n');
  const msg={type:'message',sender:me,content:t,thread_id:cur};
  if(!cur){pendingNew=true;const s={};for(const[k,v]of Object.entries(newSettings))if(v&&Object.keys(v).length)s[k]=v;if(Object.keys(s).length)msg.settings=s}
- ws.send(JSON.stringify(msg));if(tg){localStorage.setItem('agentloom_tgt',tg)}
- i.value='';i.style.height='auto';atts=[];renderAtts()}
-function mention(n){const i=$('in');i.value+=(i.value&&!i.value.endsWith(' ')?' ':'')+'@'+n+' ';i.focus()}
-async function interrupt(agent){if(!cur)return;const r=await jfetch(`/api/threads/${encodeURIComponent(cur)}/interrupt`,{method:'POST',headers:jh,body:JSON.stringify({agent:agent||null})});toast(r.ok&&r.data.agents&&r.data.agents.length?'已请求停止':'没有正在执行的任务')}
+ ws.send(JSON.stringify(msg));if(tg)localStorage.setItem('agentloom_tgt',tg);i.value='';autosize();atts=[];renderAtts()}
+function autosize(){const i=$('in');i.style.height='auto';i.style.height=Math.min(i.scrollHeight,300)+'px';renderDock()}
+async function interrupt(agent){if(!cur)return;const r=await jfetch(`/api/threads/${encodeURIComponent(cur)}/interrupt`,{method:'POST',headers:jh,body:JSON.stringify({agent:agent||null})});toast(r.ok&&r.data&&r.data.agents&&r.data.agents.length?'正在停止…':'没有正在运行的任务')}
+function acUpdate(){const i=$('in'),before=i.value.slice(0,i.selectionStart),box=$('ac');let items=[];
+ const sm=before.match(/^\/([a-z]*)$/);const mm=before.match(/(?:^|\s)@([\w-]*)$/);
+ if(sm){acMode='cmd';items=COMMANDS.filter(c=>c[0].startsWith('/'+sm[1])).map(c=>({v:c[0],l:c[0],s:c[1]}))}
+ else if(mm){acMode='at';items=names().filter(n=>n.toLowerCase().includes(mm[1].toLowerCase())).map(n=>({v:n,l:'@'+n,s:agents[n].online?'在线':'离线'}))}
+ if(!items.length){box.hidden=true;return}acI=Math.min(acI,items.length-1);box.hidden=false;box.innerHTML=items.map((x,k)=>`<button type="button" class="${k===acI?'on':''}" data-a="${esc(x.v)}">${esc(x.l)}<small>${esc(x.s)}</small></button>`).join('')}
+function acPick(v){const i=$('in'),p=i.selectionStart;let b;if(acMode==='cmd')b=v+' ';else b=i.value.slice(0,p).replace(/@[\w-]*$/,'@'+v+' ');i.value=b+i.value.slice(p);i.selectionStart=i.selectionEnd=b.length;$('ac').hidden=true;i.focus();autosize()}
 
 /* ── uploads ── */
 const hex=b=>[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');
@@ -212,165 +249,153 @@ function addFiles(list,toThread){for(const f of list){const a={key:Math.random()
 function notify(title,body){try{if(document.hidden&&window.Notification&&Notification.permission==='granted')new Notification(title,{body})}catch(e){}}
 function onMsg(m){switch(m.type){
  case'registered':if(m.principal)princ=m.principal;if(m.agents)agents=m.agents;render();break;
- case'agents_update':agents=m.agents||{};render();break;
+ case'agents_update':agents=m.agents||{};renderSide();renderPills();scheduleLive();if(!cur)renderFeed();break;
  case'agent_status':{if(!m.agent)break;const a=agents[m.agent]=agents[m.agent]||{online:true,meta:{}};
   if(m.state==='working'||m.state==='queued'){const prev=a.working||{};a.working={...(prev.thread_id===m.thread_id?prev:{}),thread_id:m.thread_id,state:m.state,run_id:m.run_id||prev.run_id,started_at:prev.thread_id===m.thread_id&&prev.started_at?prev.started_at:m.timestamp}}
-  else{a.working=null;if(m.state==='error')toast(m.agent+' 执行失败');const r=runs[m.agent];if(r)setTimeout(()=>{if(runs[m.agent]===r){r.finished=true;scheduleLive()}},4000)}
-  renderRoster();renderRail();if(m.thread_id===cur||!m.thread_id)scheduleLive();break}
+  else{a.working=null;if(m.state==='error')toast(m.agent+' 执行出错');const r=runs[m.agent];if(r)setTimeout(()=>{if(runs[m.agent]===r){r.finished=true;scheduleLive()}},4000)}
+  renderSide();scheduleLive();break}
  case'run_event':if(m.agent&&m.event)applyEvent(m.agent,m.thread_id,m.run_id,m.event);break;
  case'agent_stream':if(m.agent&&m.delta&&!(runs[m.agent]&&runs[m.agent].run_id))applyEvent(m.agent,m.thread_id,'',{kind:'text',delta:m.delta});break;
- case'agent_usage':if(agents[m.agent]){agents[m.agent].usage=m.usage;renderRoster()}break;
- case'thread_update':if(m.thread){threads[m.thread.id]=m.thread;renderRail();if(m.thread.id===cur){if(document.activeElement.id!=='ti2')$('title').textContent=m.thread.topic||cur;closed=!!m.thread.is_closed;tinfo={...tinfo,...m.thread};head()}}break;
- case'thread_settings':if(m.thread_id===cur){tset[m.agent]=m.settings||{};renderCfgSum()}break;
- case'thread_deleted':delete threads[m.thread_id];if(cur===m.thread_id)home();else renderRail();break;
+ case'agent_usage':if(agents[m.agent]){agents[m.agent].usage=m.usage;renderSide()}break;
+ case'thread_update':if(m.thread){threads[m.thread.id]={...(threads[m.thread.id]||{}),...m.thread};if(m.thread.id===cur){closed=!!m.thread.is_closed;tinfo={...tinfo,...m.thread};head()}else renderSide()}break;
+ case'thread_settings':if(m.thread_id===cur){tset[m.agent]=m.settings||{};renderPills()}break;
+ case'thread_deleted':delete threads[m.thread_id];if(cur===m.thread_id)home();else renderSide();break;
  case'approval_created':case'approval_updated':{const a=m.approval;if(!a)break;const i=apprs.findIndex(x=>x.id===a.id);i>=0?apprs[i]=a:apprs.unshift(a);
-  if(m.type==='approval_created'&&canDecide(a)){toast('待审批：'+(a.summary||a.action));notify('AgentLoom 需要你的审批',a.summary||a.action)}renderDec();renderRail();scheduleLive();break}
+  if(m.type==='approval_created'&&canDecide(a)){if(a.thread_id!==cur)toast('有新的审批请求');notify('需要你的审批',a.summary||a.action)}renderDec();renderSide();scheduleLive();break}
  case'broadcast':{if(m.sender&&m.sender!=='system'&&agents[m.sender]){const r=runs[m.sender];if(r&&r.thread_id===m.thread_id)delete runs[m.sender]}
-  if(!cur&&m.thread_id&&pendingNew&&m.sender===me){cur=m.thread_id;pendingNew=false;msgs=[];tset={...newSettings};newSettings={};$('title').textContent=(m.content||'').replace(/^@[\w-]+\s*/,'').slice(0,60);if($('tgt').value)localStorage.setItem('agentloom_tgt_'+cur,$('tgt').value);head()}
-  if(m.thread_id&&m.thread_id!==cur){unread[m.thread_id]=(unread[m.thread_id]||0)+1;renderRail();if(m.role==='agent')notify('@'+m.sender+' 回复了',plain(m.content).slice(0,120));break}
-  if(!cur)break;msgs.push(m);if(m.role==='agent'&&document.hidden)notify('@'+m.sender+' 回复了',plain(m.content).slice(0,120));renderFeed(m.sender===me);head();break}
+  if(!cur&&m.thread_id&&pendingNew&&m.sender===me){cur=m.thread_id;pendingNew=false;msgs=[];tset={...newSettings};newSettings={};tinfo={topic:(m.content||'').replace(/^@[\w-]+\s*/,'').slice(0,60)};if($('tgt').value)localStorage.setItem('agentloom_tgt_'+cur,$('tgt').value);head()}
+  if(m.thread_id&&m.thread_id!==cur){unread[m.thread_id]=(unread[m.thread_id]||0)+1;renderSide();if(m.role==='agent')notify(m.sender+' 回复了',plain(m.content).slice(0,120));break}
+  if(!cur)break;msgs.push(m);if(m.role==='agent'&&document.hidden)notify(m.sender+' 回复了',plain(m.content).slice(0,120));renderFeed(m.sender===me);head();break}
  case'artifact_added':{const a=m.artifact;if(a&&a.thread_id&&a.thread_id===cur){fileCount++;head()}if($('fild').open)loadFiles();break}
  case'artifact_deleted':if(m.thread_id===cur&&fileCount>0){fileCount--;head()}break;
  case'memory_updated':case'memory_deleted':if($('memd').open)loadMems();break;
  case'error':toast(m.error||'连接异常');if(/token|secret/i.test(m.error||''))logout()}}
-function connect(){clearTimeout(rt);ws&&ws.close();ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');renderRoster();
+function connect(){clearTimeout(rt);ws&&ws.close();ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');renderSide();
  ws.onopen=()=>{ws.send(JSON.stringify({type:'register',agent_name:'web-ui-'+Math.random().toString(36).slice(2,8),role:'human',token}));loadAll()};
- ws.onmessage=e=>onMsg(JSON.parse(e.data));
- ws.onclose=()=>{renderRoster();if(token)rt=setTimeout(connect,3000)}}
+ ws.onmessage=e=>onMsg(JSON.parse(e.data));ws.onclose=()=>{renderSide();if(token)rt=setTimeout(connect,3000)}}
 setInterval(()=>{if(ws&&ws.readyState===1)ws.send(JSON.stringify({type:'heartbeat'}))},30000);
 async function loadAll(){const [t,a,ag,c]=await Promise.all([jfetch('/api/threads'),jfetch('/api/approvals?status=pending'),jfetch('/api/agents'),jfetch('/api/config')]);
- if(ag.ok)agents=ag.data;if(t.ok)threads=t.data;if(a.ok)apprs=a.data.approvals||[];if(c.ok)hubcfg=c.data;render();if(cur&&!msgs.length)select(cur);else if(!cur)renderFeed()}
+ if(ag.ok)agents=ag.data;if(t.ok)threads=t.data;if(a.ok)apprs=a.data.approvals||[];if(c.ok)hubcfg=c.data;head();renderDec();if(cur&&!msgs.length)select(cur);else renderFeed()}
 async function login(t){const r=await fetch('/api/auth/whoami',{headers:{'X-Token':t}}).catch(()=>null);
- if(!r||!r.ok){$('auth').hidden=false;$('autherr').textContent=r&&r.status===429?'尝试次数过多，请稍后再试。':'Token 无效或无权访问，请检查或联系管理员。';localStorage.removeItem('agentloom_token');return}
+ if(!r||!r.ok){$('auth').hidden=false;$('autherr').textContent=r&&r.status===429?'尝试次数过多，请稍后再试。':'口令无效或已失效。';localStorage.removeItem('agentloom_token');return}
  token=t;localStorage.setItem('agentloom_token',t);princ=await r.json();if(!localStorage.getItem('agentloom_sender')&&princ.name&&princ.name!=='admin')me=princ.name;
  $('auth').hidden=true;connect();home()}
 function logout(){localStorage.removeItem('agentloom_token');token='';clearTimeout(rt);ws&&ws.close();ws=null;$('auth').hidden=false}
 
-/* ── settings dialog ── */
+/* ── dialogs ── */
 async function openSettings(){let data={settings:{},agent_caps:{}};
  if(cur){const r=await jfetch(`/api/threads/${encodeURIComponent(cur)}/settings`);if(r.ok)data=r.data}
  else{data.settings=JSON.parse(JSON.stringify(newSettings));data.agent_caps=Object.fromEntries(names().filter(capsOf).map(n=>[n,capsOf(n)]))}
  const caps=data.agent_caps||{},tg=tgtAgent();const list=Object.keys(caps).sort((a,b)=>(b===tg)-(a===tg)||a.localeCompare(b));
- $('sethint').textContent=cur?'每个对话可以单独设置；模型与权限立即生效，推理强度、工作目录和附加提示会在下一条消息时以同一会话重启生效。':'新对话的设置会随第一条消息一起生效。';
+ $('sethint').textContent=cur?'模型与权限立即生效；推理强度、工作目录和附加提示会在下一条消息时以同一会话重启生效。':'这些设置会随新对话的第一条消息一起生效。';
  $('setbody').innerHTML=list.map(n=>{const c=caps[n]||{},s=(data.settings||{})[n]||{},d=c.defaults||{};
   const sel=(k,opts)=>`<select data-k="${k}">${opts.map(o=>`<option value="${esc(o.id)}"${String(s[k]||'')===String(o.id)?' selected':''}>${esc(o.label)}</option>`).join('')}</select>`;
   const models=[{id:'',label:'默认'+(d.model?`（${d.model}）`:'')},...(c.models||[]).filter(m=>m.id)];if(s.model&&!models.some(m=>m.id===s.model))models.push({id:s.model,label:s.model});
   const efforts=[{id:'',label:'默认'+(d.effort?`（${d.effort}）`:'')},...(c.efforts||[]).map(e=>({id:e,label:effortLabel(e)}))];
   const modes=[{id:'',label:'默认'+(d.permission_mode?`（${modeLabel(c,d.permission_mode)}）`:'')},...(c.permission_modes||[])];
-  return`<fieldset data-agent="${esc(n)}"><legend style="color:${col(n)}">@${esc(n)}</legend><div class="grid4"><label class="fld">模型${sel('model',models)}</label><label class="fld">推理强度${sel('effort',efforts)}</label><label class="fld">权限模式${sel('permission_mode',modes)}</label><label class="fld">工作目录<input data-k="cwd" value="${esc(s.cwd||'')}" placeholder="${esc(d.cwd||'~')}"></label></div>
-  <div class="ctl"><label class="fld" style="flex:1">附加系统提示（可选）<input data-k="system_prompt" value="${esc(s.system_prompt||'')}"></label>${cur?`<button type="button" class="btn ghost sm" data-reset="${esc(n)}" style="align-self:flex-end">新会话（清空上下文）</button>`:''}</div></fieldset>`}).join('')||'<p class="hint">没有支持会话设置的节点（需要 v0.4 Worker，例如 <code class="inline-code">--adapter claude</code>）。</p>';
+  return`<fieldset data-agent="${esc(n)}"><legend style="color:${col(n)}">${esc(n)}</legend><div class="grid4"><label class="fld">模型${sel('model',models)}</label><label class="fld">推理强度${sel('effort',efforts)}</label><label class="fld">权限模式${sel('permission_mode',modes)}</label><label class="fld">工作目录<input data-k="cwd" value="${esc(s.cwd||'')}" placeholder="${esc(d.cwd||'~')}"></label></div>
+  <div class="row2"><label class="fld" style="flex:1">附加系统提示<input data-k="system_prompt" value="${esc(s.system_prompt||'')}" placeholder="可选，例如：回答用中文，先给结论"></label>${cur?`<button type="button" class="btn sm" data-reset="${esc(n)}" style="align-self:flex-end">新会话（清空上下文）</button>`:''}</div></fieldset>`}).join('')||'<p class="hint">没有支持会话设置的节点在线（需要 v0.4 Worker，例如 --adapter claude）。</p>';
  $('proj').value=((data.settings||{})['']||{}).project||'';$('setd').showModal()}
 async function saveSettings(){const all={};document.querySelectorAll('#setbody fieldset').forEach(fs=>{const s={};fs.querySelectorAll('[data-k]').forEach(el=>{s[el.dataset.k]=el.value.trim()});all[fs.dataset.agent]=s});const proj=$('proj').value.trim();
- if(!cur){newSettings={...all,'':{project:proj}};$('setd').close();renderCfgSum();toast('设置将在发送第一条消息时生效');return}
+ if(!cur){newSettings={...all,'':{project:proj}};$('setd').close();renderPills();toast('设置将在发送第一条消息时生效');return}
  let ok=true;for(const[a,s]of Object.entries(all)){const r=await jfetch(`/api/threads/${encodeURIComponent(cur)}/settings`,{method:'PUT',headers:jh,body:JSON.stringify({agent:a,settings:s})});if(r.ok)tset[a]=r.data.settings;else ok=false}
  const r=await jfetch(`/api/threads/${encodeURIComponent(cur)}/settings`,{method:'PUT',headers:jh,body:JSON.stringify({agent:'',settings:{project:proj}})});if(!r.ok)ok=false;
- $('setd').close();renderCfgSum();toast(ok?'设置已保存':'部分设置保存失败')}
-
-/* ── files dialog ── */
+ $('setd').close();renderPills();toast(ok?'已保存':'部分设置保存失败')}
+function openFiles(){$('fild').showModal();loadFiles()}
 async function loadFiles(){const r=await jfetch('/api/artifacts'+(cur?'?thread_id='+encodeURIComponent(cur):''));const l=(r.data&&r.data.artifacts)||[],q=$('filq').value.trim().toLowerCase();
  if(cur){fileCount=l.length;head()}
- $('filhint').textContent=cur?'当前对话里的所有文件。Agent 会自动下载最近的文件；也可以在消息里写文件 id 让它取用。':'你可以看到的全部文件。';
- $('fillist').innerHTML=l.filter(a=>!q||a.filename.toLowerCase().includes(q)).map(a=>`<div class="li"><div class="lx"><b>${esc(a.filename)}</b><small>${fmt(a.size_bytes)} · ${esc(a.uploader)} · ${ago(a.created_at)} · ${esc(a.id)}</small></div><button type="button" class="btn ghost sm" data-pv="${esc(a.id)}">预览</button><button type="button" class="btn ghost sm" data-f="${esc(a.id)}" data-fn="${esc(a.filename)}">下载</button><button type="button" class="btn no sm" data-rmf="${esc(a.id)}">删除</button></div>`).join('')||'<p class="hint">暂无文件，可直接拖拽文件到对话里上传。</p>'}
+ $('filhint').textContent=cur?'本对话的所有文件。Agent 会自动下载最近的文件；消息里写上文件 id 也能让它取用。':'你能看到的全部文件。';
+ $('fillist').innerHTML=l.filter(a=>!q||a.filename.toLowerCase().includes(q)).map(a=>`<div class="li"><div class="lx"><b>${esc(a.filename)}</b><small>${fmt(a.size_bytes)} · ${esc(a.uploader)} · ${ago(a.created_at)} · ${esc(a.id)}</small></div><button type="button" class="btn sm" data-pv="${esc(a.id)}">预览</button><button type="button" class="btn sm" data-f="${esc(a.id)}" data-fn="${esc(a.filename)}">下载</button><button type="button" class="btn sm no" data-rmf="${esc(a.id)}">删除</button></div>`).join('')||'<p class="hint">暂无文件。把文件拖进对话框即可上传。</p>'}
 async function preview(id){const r0=await jfetch('/api/artifacts/'+encodeURIComponent(id));if(!r0.ok)return toast('无法读取文件信息');const meta=r0.data;pvArt=meta;$('pvh').textContent=meta.filename;const box=$('pv');box.innerHTML='<p class="hint">加载中…</p>';$('pvd').showModal();
  const t=(meta.content_type||'').split(';')[0].toLowerCase(),media=/^(image\/(png|jpe?g|gif|webp|bmp)|video\/(mp4|webm)|audio\/(mpeg|wav))$/.test(t);
  if(media){if(meta.size_bytes>200*1024*1024){box.innerHTML='<p class="hint">文件过大，请下载查看。</p>';return}const r=await api(`/api/artifacts/${encodeURIComponent(id)}/download?inline=1`);if(!r.ok){box.textContent='预览失败';return}const u=URL.createObjectURL(await r.blob());box.innerHTML=/^image/.test(t)?`<img src="${u}" alt="">`:/^video/.test(t)?`<video src="${u}" controls></video>`:`<audio src="${u}" controls></audio>`;return}
  const r=await api(`/api/artifacts/${encodeURIComponent(id)}/download?inline=1`,{headers:{Range:'bytes=0-524287'}});if(!r.ok){box.textContent='预览失败';return}
- const buf=new Uint8Array(await r.arrayBuffer());if(buf.slice(0,4000).some(b=>b===0)){box.innerHTML='<p class="hint">二进制文件，暂不支持预览，请下载。</p>';return}
+ const buf=new Uint8Array(await r.arrayBuffer());if(buf.slice(0,4000).some(b=>b===0)){box.innerHTML='<p class="hint">二进制文件，请下载查看。</p>';return}
  const txt=new TextDecoder().decode(buf);box.innerHTML=(/\.md$/i.test(meta.filename)?`<div class="md">${formatContent(txt)}</div>`:`<pre>${esc(txt)}</pre>`)+(meta.size_bytes>524288?'<p class="hint">仅显示前 512 KB。</p>':'')}
 async function dl(id,name){toast('开始下载 '+(name||id));const r=await api(`/api/artifacts/${encodeURIComponent(id)}/download`).catch(()=>null);if(!r||!r.ok)return toast('下载失败');const u=URL.createObjectURL(await r.blob()),a=document.createElement('a');a.href=u;a.download=name||id;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),8000)}
-
-/* ── memory dialog ── */
-let memCache=[];
+function openMem(){$('memd').showModal();loadMems()}
 async function loadMems(){const q=$('mq').value.trim();const r=await jfetch('/api/memories'+(q?'?q='+encodeURIComponent(q):''));memCache=(r.data&&r.data.memories)||[];
- $('mlist').innerHTML=memCache.map(m=>`<div class="li"><div class="lx"><b><span class="badge">${esc(m.scope)}</span>${esc(m.title)}</b><p>${esc(m.content)}</p><small>${esc(m.created_by)} · ${ago(m.updated_at)}</small></div><button type="button" class="btn ghost sm" data-me="${esc(m.id)}">编辑</button><button type="button" class="btn no sm" data-md="${esc(m.id)}">删除</button></div>`).join('')||`<p class="hint">${q?'没有匹配的记忆':'还没有记忆。'}</p>`}
+ $('mlist').innerHTML=memCache.map(m=>`<div class="li"><div class="lx"><b><span class="badge">${esc(m.scope)}</span>${esc(m.title)}</b><p>${esc(m.content)}</p><small>${esc(m.created_by)} · ${ago(m.updated_at)}</small></div><button type="button" class="btn sm" data-me="${esc(m.id)}">编辑</button><button type="button" class="btn sm no" data-md="${esc(m.id)}">删除</button></div>`).join('')||`<p class="hint">${q?'没有匹配的记忆':'还没有记忆'}</p>`}
 async function saveMem(){const body={scope:$('mscope').value.trim()||'global',title:$('mtitle').value.trim(),content:$('mcontent').value.trim()};if(!body.content)return toast('请填写内容');
  const r=editingMem?await jfetch('/api/memories/'+encodeURIComponent(editingMem),{method:'PATCH',headers:jh,body:JSON.stringify(body)}):await jfetch('/api/memories',{method:'POST',headers:jh,body:JSON.stringify(body)});
- if(!r.ok)return toast('保存失败：'+errOf(r));editingMem=null;$('medit').textContent='';$('madd').textContent='添加记忆';$('mtitle').value='';$('mcontent').value='';loadMems()}
-
-/* ── search dialog ── */
-let srT=null;
+ if(!r.ok)return toast('保存失败：'+errOf(r));editingMem=null;$('medit').textContent='';$('madd').textContent='添加';$('mtitle').value='';$('mcontent').value='';loadMems()}
+function openSearch(){$('srd').showModal();$('srq').focus()}
 async function runSearch(){const q=$('srq').value.trim();if(q.length<2){$('srlist').innerHTML='';return}const r=await jfetch('/api/search?q='+encodeURIComponent(q));const l=(r.data&&r.data.results)||[];
- $('srlist').innerHTML=l.map(x=>`<div class="li"><div class="lx"><b>${esc(x.topic||x.thread_id)}</b><p>${esc(x.sender)}：${esc(x.content)}</p><small>${ago(x.timestamp)}</small></div><button type="button" class="btn ghost sm" data-goto="${esc(x.thread_id)}">打开</button></div>`).join('')||'<p class="hint">没有找到</p>'}
-
-/* ── tokens ── */
-async function loadTk(){const r=await jfetch('/api/tokens'),b=$('tkl');if(!r.ok){b.textContent='无权查看凭证列表。';return}
- const l=r.data.tokens||[];b.innerHTML=l.map(t=>`<div class="tk"><div><b>${esc(t.name)}</b> ${esc(t.role)}${t.revoked?' (已吊销)':''}<small>${esc(t.token_prefix)} 节点: ${esc((t.allowed_agents||['*']).join(','))}</small></div>${t.revoked?'':`<button type="button" class="btn no sm" data-rv="${esc(t.id)}">吊销</button>`}</div>`).join('')||'<p class="hint">暂无子凭证。</p>'}
-async function mkTk(){const name=$('tn').value.trim(),al=$('ta').value.split(',').map(x=>x.trim()).filter(Boolean);if(!name)return toast('请填写凭证名称');
+ $('srlist').innerHTML=l.map(x=>`<div class="li"><div class="lx"><b>${esc(x.topic||x.thread_id)}</b><p>${esc(x.sender)}：${esc(x.content)}</p><small>${ago(x.timestamp)}</small></div><button type="button" class="btn sm" data-goto="${esc(x.thread_id)}">打开</button></div>`).join('')||'<p class="hint">没有找到</p>'}
+async function loadTk(){const r=await jfetch('/api/tokens'),b=$('tkl');if(!r.ok){b.textContent='无权查看。';return}
+ const l=r.data.tokens||[];b.innerHTML=l.map(t=>`<div class="li"><div class="lx"><b>${esc(t.name)} <span class="badge">${esc(t.role)}</span>${t.revoked?'（已吊销）':''}</b><small>${esc(t.token_prefix)} · 节点 ${esc((t.allowed_agents||['*']).join(','))}</small></div>${t.revoked?'':`<button type="button" class="btn sm no" data-rv="${esc(t.id)}">吊销</button>`}</div>`).join('')||'<p class="hint">暂无子凭证。</p>'}
+async function mkTk(){const name=$('tn').value.trim(),al=$('ta').value.split(',').map(x=>x.trim()).filter(Boolean);if(!name)return toast('请填写名称');
  const r=await jfetch('/api/tokens',{method:'POST',headers:jh,body:JSON.stringify({name,role:$('tr').value,allowed_agents:al.length?al:['*']})});if(!r.ok)return toast(errOf(r)||'签发失败');const d=r.data;
- issued=d;$('tn').value='';$('iss').innerHTML=`<div class="issued">${esc(d.token)}</div><p class="hint">仅展示这一次，请立即保存。</p><button type="button" class="btn sm" data-cp="t">复制 Token</button> ${d.mcp_config?'<button type="button" class="btn ghost sm" data-cp="m">复制 MCP 配置</button>':d.worker_command?'<button type="button" class="btn ghost sm" data-cp="w">复制 Worker 命令</button>':''}`;loadTk()}
-
-/* ── misc actions ── */
-async function restart(n){const r=await jfetch(`/api/agents/${encodeURIComponent(n)}/control`,{method:'POST',headers:jh,body:JSON.stringify({action:'restart'})});toast(r.ok?'已向 '+n+' 发送重启指令':n+' 重启失败')}
-async function toggleClosed(){const a=closed?'reopen':'close',r=await jfetch(`/api/thread/${encodeURIComponent(cur)}/${a}`,{method:'POST'});if(r.ok){closed=!closed;head()}else toast((a==='close'?'关闭':'重开')+'失败')}
-async function delThread(){if(!cur||!confirm('删除这个对话及其所有消息和文件？此操作不可撤销。'))return;const r=await jfetch('/api/threads/'+encodeURIComponent(cur),{method:'DELETE'});if(r.ok){delete threads[cur];home();toast('已删除')}else toast('删除失败：'+errOf(r))}
-function rename(){const t=$('title'),prev=t.textContent,i=document.createElement('input');i.id='ti2';i.value=prev;i.setAttribute('aria-label','对话名称');i.style.cssText='font:inherit;width:100%;background:none;border:0;border-bottom:2px solid var(--ink);color:inherit;outline:0';t.replaceChildren(i);i.focus();i.select();let done=0;
- const fin=async ok=>{if(done)return;done=1;const v=i.value.trim();t.textContent=ok&&v?v:prev;if(ok&&v&&v!==prev){const r=await jfetch('/api/threads/'+encodeURIComponent(cur),{method:'PATCH',headers:jh,body:JSON.stringify({topic:v})});if(!r.ok){t.textContent=prev;toast('重命名失败')}}};
- i.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();fin(1)}if(e.key==='Escape')fin(0)};i.onblur=()=>fin(1)}
-function acUpdate(){const i=$('in'),m=i.value.slice(0,i.selectionStart).match(/(?:^|\s)@([\w-]*)$/),box=$('ac');if(!m){box.hidden=true;return}
- const l=names().filter(n=>n.toLowerCase().includes(m[1].toLowerCase()));if(!l.length){box.hidden=true;return}
- acI=Math.min(acI,l.length-1);box.hidden=false;box.innerHTML=l.map((n,k)=>`<button type="button" class="${k===acI?'on':''}" data-a="${esc(n)}"><span class="chip" style="--c:${col(n)};border:0;padding:0"><i></i></span>${esc(n)}<small>${agents[n].online?'在线':'离线'}</small></button>`).join('')}
-function acPick(n){const i=$('in'),p=i.selectionStart,b=i.value.slice(0,p).replace(/@[\w-]*$/,'@'+n+' ');i.value=b+i.value.slice(p);i.selectionStart=i.selectionEnd=b.length;$('ac').hidden=true;i.focus()}
+ issued=d;$('tn').value='';$('iss').innerHTML=`<div class="issued">${esc(d.token)}</div><p class="hint">只显示这一次，请立即保存。</p><div class="row2"><button type="button" class="btn sm pri" data-cp="t">复制口令</button>${d.mcp_config?'<button type="button" class="btn sm" data-cp="m">复制 MCP 配置</button>':d.worker_command?'<button type="button" class="btn sm" data-cp="w">复制 Worker 命令</button>':''}</div>`;loadTk()}
+async function restart(n){const r=await jfetch(`/api/agents/${encodeURIComponent(n)}/control`,{method:'POST',headers:jh,body:JSON.stringify({action:'restart'})});toast(r.ok?'已向 '+n+' 发送重启指令':'重启失败')}
+async function toggleClosed(){const a=closed?'reopen':'close',r=await jfetch(`/api/thread/${encodeURIComponent(cur)}/${a}`,{method:'POST'});if(r.ok){closed=!closed;head()}else toast('操作失败')}
+async function delThread(){if(!cur||!confirm('删除这个对话及其中的所有消息和文件？此操作不可撤销。'))return;const r=await jfetch('/api/threads/'+encodeURIComponent(cur),{method:'DELETE'});if(r.ok){delete threads[cur];home();toast('已删除')}else toast('删除失败：'+errOf(r))}
+async function rename(v){if(!cur)return;const name=(v||prompt('对话名称',$('title').textContent)||'').trim();if(!name)return;const r=await jfetch('/api/threads/'+encodeURIComponent(cur),{method:'PATCH',headers:jh,body:JSON.stringify({topic:name})});if(r.ok){tinfo.topic=name;head()}else toast('重命名失败')}
 let theme=localStorage.getItem('agentloom_theme')||'auto';
-function applyTheme(){document.documentElement.dataset.theme=theme==='auto'?'':theme;$('th').textContent={auto:'主题: 自动',light:'主题: 浅色',dark:'主题: 深色'}[theme]}
+function applyTheme(){document.documentElement.dataset.theme=theme==='auto'?'':theme;$('th').textContent={auto:'◐ 主题：跟随系统',light:'◐ 主题：浅色',dark:'◐ 主题：深色'}[theme]}
 
 function boot(){
  $('authf').onsubmit=e=>{e.preventDefault();try{if(window.Notification&&Notification.permission==='default')Notification.requestPermission()}catch(x){}login($('tok').value.trim())};
- $('out').onclick=logout;$('new').onclick=home;$('menu').onclick=()=>$('app').classList.toggle('open');
- $('comp').onsubmit=e=>{e.preventDefault();send()};
- $('in').onkeydown=e=>{const ac=$('ac');if(!ac.hidden){const bs=[...ac.children];if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();acI=(acI+(e.key==='ArrowDown'?1:-1)+bs.length)%bs.length;acUpdate();return}if(e.key==='Enter'||e.key==='Tab'){e.preventDefault();acPick(bs[acI].dataset.a);return}if(e.key==='Escape'){ac.hidden=true;return}}
-  if(e.key==='Escape'&&!$('stop').hidden){e.preventDefault();interrupt();return}
+ $('out').onclick=logout;$('new').onclick=home;
+ $('menu').onclick=()=>isMobile()?$('app').classList.toggle('open'):$('app').classList.toggle('collapsed');$('hide').onclick=()=>isMobile()?$('app').classList.remove('open'):$('app').classList.add('collapsed');
+ $('box').onsubmit=e=>{e.preventDefault();send()};
+ $('in').onkeydown=e=>{const ac=$('ac');if(!ac.hidden){const bs=[...ac.children];if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();acI=(acI+(e.key==='ArrowDown'?1:-1)+bs.length)%bs.length;acUpdate();return}if((e.key==='Enter'&&acMode==='at')||e.key==='Tab'){e.preventDefault();acPick(bs[acI].dataset.a);return}if(e.key==='Escape'){ac.hidden=true;return}}
+  if(e.key==='Tab'&&e.shiftKey){e.preventDefault();cycleMode();return}
+  if(e.key==='Escape'&&workingHere().length){e.preventDefault();interrupt();return}
   if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();send()}};
- $('in').oninput=e=>{e.target.style.height='auto';e.target.style.height=Math.min(e.target.scrollHeight,240)+'px';acI=0;acUpdate()};
+ $('in').oninput=()=>{acI=0;autosize();acUpdate()};
  $('in').onpaste=e=>{const fs=[...((e.clipboardData&&e.clipboardData.files)||[])];if(fs.length){e.preventDefault();addFiles(fs)}};
- $('tgt').onchange=()=>{if(cur)localStorage.setItem('agentloom_tgt_'+cur,$('tgt').value);else localStorage.setItem('agentloom_tgt',$('tgt').value);renderCfgSum()};
- $('stop').onclick=()=>interrupt();$('att').onclick=()=>{$('file').dataset.thread='';$('file').click()};
+ $('tgt').onchange=()=>{$('tgt').dataset.user='1';if(cur)localStorage.setItem('agentloom_tgt_'+cur,$('tgt').value);else localStorage.setItem('agentloom_tgt',$('tgt').value);renderPills();if(!cur)renderFeed()};
+ $('pm').onchange=()=>applySetting('model',$('pm').value);$('pe').onchange=()=>applySetting('effort',$('pe').value);$('pp').onchange=()=>applySetting('permission_mode',$('pp').value);
+ $('att').onclick=()=>{$('file').dataset.thread='';$('file').click()};
  $('file').onchange=e=>{const fs=[...e.target.files];const toThread=!!e.target.dataset.thread;e.target.value='';if(fs.length)addFiles(fs,toThread)};
- let dragN=0;const main=$('main');
- main.addEventListener('dragenter',e=>{if([...(e.dataTransfer.types||[])].includes('Files')){dragN++;$('drop').hidden=false}});
- main.addEventListener('dragleave',()=>{if(--dragN<=0){dragN=0;$('drop').hidden=true}});
- main.addEventListener('dragover',e=>{if([...(e.dataTransfer.types||[])].includes('Files'))e.preventDefault()});
- main.addEventListener('drop',e=>{dragN=0;$('drop').hidden=true;if(e.dataTransfer.files&&e.dataTransfer.files.length){e.preventDefault();addFiles([...e.dataTransfer.files])}});
+ let dragN=0;
+ document.addEventListener('dragenter',e=>{if([...((e.dataTransfer&&e.dataTransfer.types)||[])].includes('Files')){dragN++;$('drop').hidden=false}});
+ document.addEventListener('dragleave',()=>{if(--dragN<=0){dragN=0;$('drop').hidden=true}});
+ document.addEventListener('dragover',e=>{if([...((e.dataTransfer&&e.dataTransfer.types)||[])].includes('Files'))e.preventDefault()});
+ document.addEventListener('drop',e=>{dragN=0;$('drop').hidden=true;if(e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files.length){e.preventDefault();addFiles([...e.dataTransfer.files])}});
  document.addEventListener('toggle',e=>{const d=e.target;if(d&&d.dataset&&d.dataset.k){d.open?openTools.add(d.dataset.k):openTools.delete(d.dataset.k)}},true);
  document.addEventListener('click',e=>{const x=s=>e.target.closest(s);let el;
-  if(el=x('[data-rs]'))restart(el.dataset.rs);
-  else if(el=x('[data-stop]'))interrupt(el.dataset.stop);
-  else if(el=x('[data-a]'))acPick(el.dataset.a);
+  if(el=x('[data-a]'))acPick(el.dataset.a);
   else if(el=x('[data-opentk]'))$('tk').click();
-  else if(el=x('[data-rv]'))jfetch('/api/tokens/'+encodeURIComponent(el.dataset.rv),{method:'DELETE'}).then(r=>{toast(r.ok?'已吊销凭证':'吊销失败');loadTk()});
+  else if(el=x('[data-rv]'))jfetch('/api/tokens/'+encodeURIComponent(el.dataset.rv),{method:'DELETE'}).then(r=>{toast(r.ok?'已吊销':'吊销失败');loadTk()});
   else if(el=x('[data-cp]'))copyText(el.dataset.cp==='t'?issued.token:el.dataset.cp==='m'?JSON.stringify(issued.mcp_config,null,2):issued.worker_command);
   else if(el=x('[data-pv]'))preview(el.dataset.pv);
   else if(el=x('[data-f]'))dl(el.dataset.f,el.dataset.fn);
   else if(el=x('[data-rmf]')){if(confirm('删除这个文件？'))jfetch('/api/artifacts/'+encodeURIComponent(el.dataset.rmf),{method:'DELETE'}).then(r=>{toast(r.ok?'已删除':'删除失败');loadFiles()})}
   else if(el=x('[data-rmatt]')){atts=atts.filter(a=>a.key!==el.dataset.rmatt);renderAtts()}
-  else if(el=x('[data-steps]')){const i=el.dataset.steps,s=el.closest('.b').querySelector('.steps');if(s){s.hidden=!s.hidden;s.hidden?exp.delete('s'+i):exp.add('s'+i);el.textContent=el.textContent.replace(/^(查看过程|收起过程)/,s.hidden?'查看过程':'收起过程')}}
   else if(el=x('[data-goto]')){[$('srd'),$('fild')].forEach(d=>d.open&&d.close());select(el.dataset.goto)}
-  else if(el=x('[data-reset]')){const n=el.dataset.reset;if(confirm(`清空 @${n} 在这个对话里的上下文，下一条消息开启新会话？`))jfetch(`/api/threads/${encodeURIComponent(cur)}/reset_session`,{method:'POST',headers:jh,body:JSON.stringify({agent:n})}).then(r=>toast(r.ok?'已开启新会话':'操作失败：'+errOf(r)))}
+  else if(el=x('[data-grp]')){const g=el.dataset.grp;collapsedGroups.has(g)?collapsedGroups.delete(g):collapsedGroups.add(g);localStorage.setItem('agentloom_groups',JSON.stringify([...collapsedGroups]));renderSide()}
+  else if(el=x('[data-reset]')){const n=el.dataset.reset;if(confirm(`清空 ${n} 在这个对话里的上下文，下一条消息开启新会话？`))jfetch(`/api/threads/${encodeURIComponent(cur)}/reset_session`,{method:'POST',headers:jh,body:JSON.stringify({agent:n})}).then(r=>toast(r.ok?'已开启新会话':'失败：'+errOf(r)))}
   else if(el=x('[data-me]')){const m=memCache.find(y=>y.id===el.dataset.me);if(m){editingMem=m.id;$('mscope').value=m.scope;$('mtitle').value=m.title;$('mcontent').value=m.content;$('madd').textContent='保存修改';$('medit').textContent='正在编辑：'+m.title;$('mcontent').focus()}}
   else if(el=x('[data-md]')){if(confirm('删除这条记忆？'))jfetch('/api/memories/'+encodeURIComponent(el.dataset.md),{method:'DELETE'}).then(()=>loadMems())}
-  else if(el=x('[data-d]')){el.disabled=true;jfetch(`/api/approvals/${encodeURIComponent(el.dataset.id)}/decide`,{method:'POST',headers:jh,body:JSON.stringify({decision:el.dataset.d})}).then(r=>{if(!r.ok){toast('审批失败：'+errOf(r));el.disabled=false}else{const a=apprs.find(y=>y.id===el.dataset.id);if(a)Object.assign(a,r.data.approval);renderDec();scheduleLive();renderRail()}})}
+  else if(el=x('[data-d]'))decide(el);
   else if(el=x('.ti'))select(el.dataset.t);
-  else if(el=x('.chip[data-n]')){if(e.shiftKey||!cur)mention(el.dataset.n);else{$('tgt').value=el.dataset.n;$('tgt').onchange()}}
-  else if(el=x('.chip[data-q]')){$('in').value=el.dataset.q;$('in').focus()}
-  else if(el=x('.node'))mention(el.dataset.n);
-  else if(el=x('.cp')){const r=el.closest('.row'),m=r&&msgs[+r.dataset.i];if(m)copyText(m.content||'')}});
- $('ren').onclick=rename;$('cls').onclick=toggleClosed;$('del').onclick=delThread;
- $('setb').onclick=openSettings;$('setb2').onclick=openSettings;$('setsave').onclick=saveSettings;$('setx').onclick=()=>$('setd').close();
- $('filb').onclick=()=>{$('fild').showModal();loadFiles()};$('filx').onclick=()=>$('fild').close();$('filq').oninput=loadFiles;$('filup').onclick=()=>{$('file').dataset.thread='1';$('file').click()};
+  else if(el=x('.ag[data-n]')){if(e.shiftKey&&canControl())restart(el.dataset.n);else{$('tgt').value=el.dataset.n;$('tgt').onchange()}}
+  else if(el=x('[data-q]')){$('in').value=el.dataset.q;autosize();$('in').focus()}
+  else if(el=x('.cp')){const r=el.closest('.msg'),m=r&&msgs[+r.dataset.i];if(m)copyText(m.content||'')}});
+ $('title').onclick=()=>cur&&rename();$('cls').onclick=toggleClosed;$('del').onclick=delThread;
+ $('setb').onclick=openSettings;$('setsave').onclick=saveSettings;$('setx').onclick=()=>$('setd').close();
+ $('filb').onclick=openFiles;$('filx').onclick=()=>$('fild').close();$('filq').oninput=loadFiles;$('filup').onclick=()=>{$('file').dataset.thread='1';$('file').click()};
  $('pvx').onclick=()=>{$('pvd').close();$('pv').innerHTML=''};$('pvdl').onclick=()=>pvArt&&dl(pvArt.id,pvArt.filename);
- $('mem').onclick=()=>{$('memd').showModal();loadMems()};$('memx').onclick=()=>$('memd').close();$('madd').onclick=saveMem;let mqT=null;$('mq').oninput=()=>{clearTimeout(mqT);mqT=setTimeout(loadMems,250)};
- $('srch').onclick=()=>{$('srd').showModal();$('srq').focus()};$('srx').onclick=()=>$('srd').close();$('srq').oninput=()=>{clearTimeout(srT);srT=setTimeout(runSearch,300)};
+ $('mem').onclick=openMem;$('memx').onclick=()=>$('memd').close();$('madd').onclick=saveMem;let mqT=null;$('mq').oninput=()=>{clearTimeout(mqT);mqT=setTimeout(loadMems,250)};
+ $('srch').onclick=openSearch;$('srx').onclick=()=>$('srd').close();$('srq').oninput=()=>{clearTimeout(srT);srT=setTimeout(runSearch,300)};
  $('tk').onclick=()=>{$('iss').innerHTML='';$('tkd').showModal();loadTk()};$('tkx').onclick=()=>$('tkd').close();$('mk').onclick=mkTk;
  document.querySelectorAll('dialog').forEach(d=>d.addEventListener('click',e=>{if(e.target===d)d.close()}));
  $('th').onclick=()=>{theme={auto:'light',light:'dark',dark:'auto'}[theme];localStorage.setItem('agentloom_theme',theme);applyTheme()};
  $('who').onclick=()=>{$('nm').value=me;$('nmd').showModal();$('nm').select()};
- const saveNm=()=>{const v=$('nm').value.trim();if(v){me=v.slice(0,24);localStorage.setItem('agentloom_sender',me);renderRail()}$('nmd').close()};
+ const saveNm=()=>{const v=$('nm').value.trim();if(v){me=v.slice(0,24);localStorage.setItem('agentloom_sender',me);renderSide()}$('nmd').close()};
  $('nms').onclick=saveNm;$('nmx').onclick=()=>$('nmd').close();$('nm').onkeydown=e=>{if(e.key==='Enter')saveNm()};
- $('ts').oninput=renderRail;
+ $('ts').oninput=renderSide;
  $('jump').onclick=()=>{$('feed').scrollTop=$('feed').scrollHeight;$('jump').hidden=true};
  $('feed').onscroll=()=>{const f=$('feed');if(f.scrollHeight-f.scrollTop-f.clientHeight<60)$('jump').hidden=true;if(f.scrollTop<80)loadOlder()};
  document.addEventListener('keydown',e=>{if(document.querySelector('dialog[open]'))return;
-  if((e.metaKey||e.ctrlKey)&&e.shiftKey&&(e.key==='F'||e.key==='f')){e.preventDefault();$('srch').click()}
-  else if((e.metaKey||e.ctrlKey)&&e.key==='k'){e.preventDefault();$('app').classList.add('open');$('ts').focus()}
-  else if(e.key==='/'&&!/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)){e.preventDefault();$('in').focus()}});
- setInterval(renderRail,60000);
+  const inField=/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
+  if((!inField||(document.activeElement===$('in')&&!$('in').value))&&/^[123]$/.test(e.key)&&!e.ctrlKey&&!e.metaKey&&!e.altKey){const card=document.querySelector('#feed .live .apr');if(card){const b=card.querySelector(`[data-d="${{1:'allow_once',2:'allow_always',3:'deny'}[e.key]}"]`);if(b){e.preventDefault();decide(b);return}}}
+  if((e.metaKey||e.ctrlKey)&&e.shiftKey&&(e.key==='F'||e.key==='f')){e.preventDefault();openSearch()}
+  else if((e.metaKey||e.ctrlKey)&&e.key==='k'){e.preventDefault();if(isMobile())$('app').classList.add('open');$('app').classList.remove('collapsed');$('ts').focus()}
+  else if(e.key==='Escape'&&workingHere().length){interrupt()}
+  else if(e.key==='/'&&!inField){e.preventDefault();$('in').focus()}});
+ setInterval(renderSide,60000);
  applyTheme();if(token)login(token);else $('auth').hidden=false}
+function decide(el){el.disabled=true;jfetch(`/api/approvals/${encodeURIComponent(el.dataset.id)}/decide`,{method:'POST',headers:jh,body:JSON.stringify({decision:el.dataset.d})}).then(r=>{if(!r.ok){toast('审批失败：'+errOf(r));el.disabled=false}else{const a=apprs.find(y=>y.id===el.dataset.id);if(a)Object.assign(a,r.data.approval);renderDec();scheduleLive();renderSide()}})}

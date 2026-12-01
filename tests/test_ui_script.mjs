@@ -112,19 +112,19 @@ const toolApr = {
 const aprHtml = sandbox.aprCard(toolApr, true);
 assert.ok(!aprHtml.includes('<img'), 'Tool input must be escaped');
 assert.ok(!aprHtml.includes('<b>why'), 'Policy reason must be escaped');
-assert.ok(aprHtml.includes('允许一次') && aprHtml.includes('总是允许') && aprHtml.includes('拒绝'), 'All options rendered');
+assert.ok(aprHtml.includes('data-d="allow_once"') && aprHtml.includes('总是允许') && aprHtml.includes('拒绝'), 'All options rendered');
 
 vm.runInContext("princ = { can_control: false, allowed_agents: ['other-node'] }", sandbox);
 const aprOpHtml = sandbox.aprCard({ ...toolApr, payload: { ...toolApr.payload } }, true);
-assert.ok(!aprOpHtml.includes('允许一次'), 'Operator outside the node ACL must not see decision buttons');
+assert.ok(!aprOpHtml.includes('data-d='), 'Operator outside the node ACL must not see decision buttons');
 vm.runInContext("princ = { can_control: false, allowed_agents: ['node-1'] }", sandbox);
-assert.ok(sandbox.aprCard(toolApr, true).includes('允许一次'), 'Operator with node access can decide');
+assert.ok(sandbox.aprCard(toolApr, true).includes('data-d="deny"'), 'Operator with node access can decide');
 
 // 5. Tool cards escape inputs/outputs and summarise common tools
 const card = sandbox.toolCard({ id: 't1', name: 'Edit', status: 'done',
   input: { file_path: '/tmp/<x>.py', old_string: '<script>a</script>', new_string: 'b' }, output: '<iframe>' });
 assert.ok(!card.includes('<script>a') && !card.includes('<iframe>') && !card.includes('<x>'), 'Tool card must escape');
-assert.ok(card.includes('class="del"') && card.includes('class="add"'), 'Edit renders a diff');
+assert.ok(card.includes('<div class="d">') && card.includes('<div class="a">') && card.includes('+1') && card.includes('−1'), 'Edit renders a line diff with counts');
 assert.equal(sandbox.toolSummary('Bash', { command: 'ls -la' }), 'ls -la');
 assert.equal(sandbox.toolSummary('Read', { file_path: '/etc/hosts' }), '/etc/hosts');
 assert.equal(vm.runInContext("toolLabel('mcp__agentloom__memory_save')", sandbox), 'memory_save · agentloom');

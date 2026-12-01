@@ -728,8 +728,14 @@ class HubState:
         else:
             await self.broadcast_message("system", text, [], thread.id, role="system", thread=thread)
 
+    def thread_dict(self, thread: Thread) -> dict:
+        d = thread.to_dict()
+        common = (self.thread_settings.get(thread.id) or {}).get("") or {}
+        d["project"] = common.get("project", "")
+        return d
+
     async def broadcast_thread_update(self, thread: Thread) -> None:
-        await self.send_to_humans({"type": "thread_update", "thread": thread.to_dict()}, thread=thread)
+        await self.send_to_humans({"type": "thread_update", "thread": self.thread_dict(thread)}, thread=thread)
 
     async def deliver_to_agents(self, sender: str, content: str, mentions: list[str], thread: Thread) -> list[str]:
         delivered = []
@@ -1164,7 +1170,7 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
     async def list_threads(principal: Principal = Depends(require_operator)):
         visible = [t for t in state.threads.values() if state.can_view_thread(principal, t)]
         visible.sort(key=lambda t: t.last_activity, reverse=True)
-        return {t.id: t.to_dict() for t in visible}
+        return {t.id: state.thread_dict(t) for t in visible}
 
     @app.get("/api/threads/{thread_id}")
     async def get_thread(
@@ -1201,7 +1207,7 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         artifacts = await state.db.run(state.db.list_artifacts_sync, thread_id)
         serialized = [state.serialize_message(m) for m in msgs]
         return {
-            **t.to_dict(),
+            **state.thread_dict(t),
             "messages": serialized,
             "artifacts": artifacts,
             "has_more": has_more,
@@ -1276,6 +1282,8 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         if agent and not principal.can_access_agent(agent):
             raise HTTPException(status_code=403, detail=f"Node '{agent}' outside token ACL scope")
         current = await state.update_thread_settings(t, agent, req.settings or {}, replace=req.replace)
+        if not agent:
+            await state.broadcast_thread_update(t)
         targets = [agent] if agent else [a for a in state.agents if a in t.participants]
         for name in targets:
             if state.is_agent_online(name):

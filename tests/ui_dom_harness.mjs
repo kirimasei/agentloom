@@ -95,55 +95,59 @@ await tick(200);
 check($('auth').hidden, 'auth screen hidden after login');
 push({ type: 'registered', principal: { name: 'admin', can_control: true, allowed_agents: ['*'] }, agents });
 await tick();
-check($('roster').textContent.includes('5h 26%'), 'usage shown on roster chip');
+check($('agents').textContent.includes('5h 26%'), 'usage shown on agent chip');
 check($('tl').querySelector('.ti'), 'thread listed');
-check(!$('tl').innerHTML.includes('<b>x</b>'), 'thread topic escaped');
+check(!$('tl').querySelector('b b'), 'thread topic escaped');
+check($('feed').querySelector('.hero'), 'home hero shown');
 
 // open thread
 $('tl').querySelector('.ti').click();
 await tick(100);
-check($('feed').querySelectorAll('article.row').length === 2, 'two non-system messages rendered');
+check($('feed').querySelectorAll('.msg').length === 2, 'two non-system messages rendered: ' + $('feed').querySelectorAll('.msg').length);
+check($('feed').querySelector('.msg.user .bub'), 'user bubble');
 check(!$('feed').innerHTML.includes('<script>alert'), 'message content escaped');
 check($('feed').querySelector('.md-table'), 'markdown table rendered');
-check($('feed').querySelector('[data-steps]'), 'timeline toggle rendered');
-$('feed').querySelector('[data-steps]').click();
-await tick();
-check(!$('feed').querySelector('.steps').hidden, 'timeline expands');
+check($('feed').querySelectorAll('.msg.asst .tr').length === 2, 'timeline tools inline');
+check($('feed').querySelector('.msg.asst .tr .cnt'), 'edit shows +/- counts');
 check($('tgt').value === 'cc', 'default target = last agent in thread');
-check($('cfgsum').textContent.includes('opus'), 'settings summary shows model');
+check($('pm').value === 'opus' && !$('pm').hidden, 'model pill reflects thread setting');
 
 // live run
 push({ type: 'agent_status', agent: 'cc', state: 'working', thread_id: TID, run_id: 'run_1', timestamp: new Date().toISOString() });
 for (const ev of [{ kind: 'session', session_id: 's' }, { kind: 'thinking_start' }, { kind: 'thinking', delta: 'hmm' }, { kind: 'text', delta: 'Let me ' }, { kind: 'text', delta: 'check' },
   { kind: 'tool_pending', id: 'x1', name: 'Bash' }, { kind: 'tool_start', id: 'x1', name: 'Bash', input: { command: 'ls <x>' } },
-  { kind: 'tool_start', id: 'x2', name: 'TodoWrite', input: { todos: [{ content: 'a', status: 'completed' }, { content: 'b', status: 'in_progress' }] } },
+  { kind: 'tool_start', id: 'x2', name: 'TodoWrite', input: { todos: [{ content: 'a', status: 'completed' }, { content: 'b', status: 'in_progress', activeForm: 'doing b' }] } },
   { kind: 'notice', text: 'note <b>' }])
   push({ type: 'run_event', agent: 'cc', thread_id: TID, run_id: 'run_1', event: ev });
 await tick(60);
 const live = $('feed').querySelector('.live');
-check(live, 'live card rendered');
-check(live && live.textContent.includes('Let me check'), 'streamed text in live card');
-check(live && live.querySelector('.tool.running'), 'running tool card');
-check(live && live.querySelector('.todo'), 'todo list rendered');
-check(!$('stop').hidden, 'stop button visible while working');
+check(live, 'live block rendered');
+check(live && live.textContent.includes('Let me check'), 'streamed text in live block');
+check(live && live.querySelector('.tr.running'), 'running tool row');
+check(live && live.querySelector('.think'), 'thinking block');
+check(!$('todos').hidden && $('todos').textContent.includes('doing b'), 'todo panel above composer');
+check(!$('status').hidden && $('status').textContent.includes('cc'), 'status line shown');
+check($('send').classList.contains('stop'), 'send button turns into stop');
 push({ type: 'approval_created', approval: { id: 'apr_1', thread_id: TID, requester: 'cc', target_agent: 'cc', action: 'tool:Bash', summary: 'Bash: rm x', status: 'pending',
   payload: { kind: 'tool', tool_name: 'Bash', input: { command: 'rm x' }, options: ['allow_once', 'allow_always', 'deny'], run_id: 'run_1' } } });
 await tick(60);
 const card = $('feed').querySelector('.live .apr');
 check(card && card.querySelectorAll('[data-d]').length === 3, 'inline approval card with 3 buttons');
-check(!$('dec').querySelector('.apr'), 'inline approval not duplicated in top bar');
-card && card.querySelector('[data-d="allow_always"]').click();
+check(!$('dec').querySelector('.apr'), 'inline approval not duplicated');
+check($('status').textContent.includes('审批'), 'status says waiting for approval');
+$('in').focus(); $('in').dispatchEvent(new w.KeyboardEvent('keydown', { key: '2', bubbles: true }));
 await tick(60);
-check(calls.some(c => c.startsWith('POST /api/approvals/apr_1/decide')), 'decide called');
+check(calls.some(c => c.startsWith('POST /api/approvals/apr_1/decide')), 'decide via keyboard shortcut');
 push({ type: 'run_event', agent: 'cc', thread_id: TID, run_id: 'run_1', event: { kind: 'tool_end', id: 'x1', is_error: false, output: 'out' } });
-$('stop').click();
+$('send').click();
 await tick(60);
-check(calls.some(c => c.startsWith(`POST /api/threads/${TID}/interrupt`)), 'interrupt called');
+check(calls.some(c => c.startsWith(`POST /api/threads/${TID}/interrupt`)), 'stop button interrupts');
 push({ type: 'broadcast', sender: 'cc', role: 'agent', content: 'final [已中断]', thread_id: TID, id: '4', timestamp: new Date().toISOString(), meta: { interrupted: true, ok: false } });
 push({ type: 'agent_status', agent: 'cc', state: 'idle', thread_id: TID });
 await tick(60);
-check(!$('feed').querySelector('.live'), 'live card removed after final reply');
+check(!$('feed').querySelector('.live'), 'live block removed after final reply');
 check($('feed').textContent.includes('已中断'), 'final message shows interrupted');
+check(!$('send').classList.contains('stop'), 'send button back to send');
 
 // send with default target
 $('in').value = 'do the thing';
@@ -152,13 +156,24 @@ await tick();
 const lastSent = sent.filter(s => s.type === 'message').pop();
 check(lastSent && lastSent.content === '@cc do the thing' && lastSent.thread_id === TID, 'message auto-prefixed with target: ' + JSON.stringify(lastSent));
 
+// slash commands and Shift+Tab
+$('in').value = '/mod'; $('in').dispatchEvent(new w.Event('input'));
+check(!$('ac').hidden && $('ac').textContent.includes('/model'), 'slash popover lists /model');
+$('in').value = '/model haiku';
+$('in').dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+await tick(60);
+check(calls.filter(c => c === `PUT /api/threads/${TID}/settings`).length >= 1, 'slash /model updates settings');
+check(!sent.some(s => s.type === 'message' && s.content.includes('/model')), 'slash command not sent as message');
+$('in').dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true }));
+await tick(60);
+check(calls.filter(c => c === `PUT /api/threads/${TID}/settings`).length >= 2, 'Shift+Tab cycles permission mode');
+
 // attachments: upload flow then send includes artifact reference
-const evalIn = code => w.eval(code);
-evalIn("addFiles([new File(['0123456789'], 'f.txt', {type:'text/plain'})])");
+w.eval("addFiles([new File(['0123456789'], 'f.txt', {type:'text/plain'})])");
 await tick(200);
-check(calls.filter(c => c.startsWith('PUT /api/uploads/up_1')).length === 3, 'chunked upload in 3 parts: ' + calls.filter(c => c.startsWith('PUT')).join(','));
+check(calls.filter(c => c.startsWith('PUT /api/uploads/up_1')).length === 3, 'chunked upload in 3 parts');
 check($('atts').textContent.includes('f.txt'), 'attachment chip shown');
-$('in').value = 'see file';
+$('in').value = 'see file'; $('in').dispatchEvent(new w.Event('input'));
 $('send').click();
 await tick();
 const withFile = sent.filter(s => s.type === 'message').pop();
@@ -167,9 +182,7 @@ check(withFile && withFile.content.includes('art_9_aaaaaaaa'), 'attachment refer
 // dialogs
 $('setb').click(); await tick(60);
 check($('setd').open && $('setbody').querySelectorAll('select').length === 3, 'settings dialog with 3 selects');
-$('setbody').querySelector('[data-k="effort"]').value = 'max';
 $('setsave').click(); await tick(60);
-check(calls.some(c => c === `PUT /api/threads/${TID}/settings`), 'settings saved');
 $('filb').click(); await tick(60);
 check($('fild').open && $('fillist').querySelector('[data-pv]') && !$('fillist').querySelector('i'), 'files dialog lists escaped files');
 $('fillist').querySelector('[data-pv]').click(); await tick(60);
@@ -181,10 +194,11 @@ check(calls.some(c => c === 'POST /api/memories'), 'memory saved');
 $('srch').click(); $('srq').value = 'found'; $('srq').dispatchEvent(new w.Event('input')); await tick(400);
 check($('srlist').querySelector('[data-goto]'), 'search results listed');
 
-// new conversation: settings ride on first message
+// new conversation: pill choices ride on the first message
 $('new').click(); await tick();
-evalIn("newSettings={cc:{model:'haiku'}}");
-$('in').value = 'hi there'; $('send').click(); await tick();
+check($('feed').querySelector('.hero'), 'hero on new conversation');
+$('pm').value = 'haiku'; $('pm').dispatchEvent(new w.Event('change')); await tick();
+$('in').value = 'hi there'; $('in').dispatchEvent(new w.Event('input')); $('send').click(); await tick();
 const first = sent.filter(s => s.type === 'message').pop();
 check(first && first.thread_id === null && first.settings && first.settings.cc.model === 'haiku', 'new thread carries settings: ' + JSON.stringify(first));
 
