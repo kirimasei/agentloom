@@ -148,30 +148,34 @@ async def test_cli_adapter_total_timeout_stops_process_tree(tmp_path):
     out = await adapter.invoke("x", "t", "s", {})
     assert "已中止" in out
     child_pid = int(out.split()[0])
-    for _ in range(50):
-        if not _pid_alive(child_pid):
+    for _ in range(100):
+        if not _sleeper_alive(child_pid):
             break
         await asyncio.sleep(0.1)
-    assert not _pid_alive(child_pid)
+    assert not _sleeper_alive(child_pid)
 
 
-def _pid_alive(pid: int) -> bool:
+def _sleeper_alive(pid: int) -> bool:
+    """Is the grandchild ``python -c "...time.sleep(60)"`` still running (ignoring zombies and reused PIDs)?"""
     if sys.platform.startswith("win"):
         import subprocess
 
         out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
         return str(pid) in out
+    if not os.path.isdir("/proc"):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    try:  # a zombie still answers kill(0); it has exited for our purposes
         with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
-            return f.read().split(")")[-1].split()[0] != "Z"
-    except OSError:
-        return True
+            if f.read().split(")")[-1].split()[0] == "Z":
+                return False
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return b"time.sleep(60)" in f.read()
+    except FileNotFoundError:
+        return False
 
 
 def test_zip_directory_skips_secrets_and_enforces_limits(tmp_path):

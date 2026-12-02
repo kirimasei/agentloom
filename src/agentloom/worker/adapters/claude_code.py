@@ -22,8 +22,8 @@ import uuid
 from typing import Optional
 
 from agentloom.procutil import resolve_argv, spawn_kwargs, stop_tree
-from agentloom.protocol import format_memories, format_pending_approvals
 from agentloom.worker.adapters import BaseAdapter, RunContext, RunResult, UnsolicitedHandler
+from agentloom.worker.adapters.session_turn import agentloom_instructions, aux_prompt, build_turn_content
 from agentloom.worker.claude.policy import ToolPolicy
 from agentloom.worker.claude.session import (
     ClaudeSession,
@@ -52,8 +52,6 @@ PERMISSION_MODES = [
     {"id": "dontAsk", "label": "不询问（未授权即拒绝）", "desc": "未预先授权的操作直接拒绝，不弹审批", "advanced": True},
 ]
 _MODE_IDS = {m["id"] for m in PERMISSION_MODES}
-HISTORY_CHAR_BUDGET = 30000
-MEMORY_CHAR_BUDGET = 8000
 
 
 def _short_input(tool: str, data: dict) -> str:
@@ -217,25 +215,7 @@ class ClaudeCodeAdapter(BaseAdapter):
         return "manual" if mode == "yolo" else mode
 
     def _system_prompt(self, extra: str = "") -> str:
-        name = self.node_name or "claude"
-        lines = [
-            f"You are running inside AgentLoom as worker node '{name}', collaborating with humans and other AI agents in shared threads.",
-            "Each user turn shows who sent the message ([来自 X 的消息]) and may include new thread messages, shared memories and attached files.",
-            "Your final answer of each turn is posted to the thread verbatim; your tool calls are shown live to the humans as cards.",
-            "Files: attachments sent to you are already downloaded and their local paths are listed. To send files back, write them to disk and put `[[ARTIFACT_UPLOAD: /absolute/path]]` (optionally `| name.ext`) on its own line in your final answer; directories are zipped automatically. Never upload credentials.",
-            f"Hand-off: to ask another agent for help, @mention it in your final answer (never mention yourself, @{name}).",
-            "Long-term shared memory: to remember a durable fact for future sessions and other agents, add a block to your final answer:",
-            "[[MEMORY: scope | short title]]",
-            "the fact, decision or preference",
-            "[[/MEMORY]]",
-            f"scope is global, project:<name> or agent:{name}. Only save things that will matter later.",
-            "Some paths (credential files, the residential egress wrapper) are blocked by AgentLoom policy; do not try to work around a block — explain it instead.",
-        ]
-        if self.extra_system_prompt:
-            lines.append(self.extra_system_prompt)
-        if extra:
-            lines.append("Additional instructions for this thread:\n" + extra)
-        return "\n".join(lines)
+        return agentloom_instructions(self.node_name or "claude", self.extra_system_prompt, extra)
 
     # ── session management ────────────────────────────────────────────
     def _ensure_reaper(self) -> None:
@@ -482,54 +462,7 @@ class ClaudeCodeAdapter(BaseAdapter):
 
     # ── turn content ──────────────────────────────────────────────────
     def _turn_content(self, ctx: RunContext, fresh: bool) -> str:
-        st = self.state.setdefault(ctx.thread_id, {})
-        recent = list((ctx.raw_msg or {}).get("recent_messages") or [])
-        if recent and (recent[-1].get("content") == ctx.content):
-            recent = recent[:-1]
-        me = self.node_name
-        if not fresh and me:
-            last_mine = max((i for i, m in enumerate(recent) if m.get("sender") == me), default=-1)
-            recent = recent[last_mine + 1 :]
-        parts: list[str] = []
-        if recent:
-            title = "[此前的线程对话（供参考）]" if fresh else "[自你上次回复后线程里的新消息]"
-            lines: list[str] = []
-            budget = HISTORY_CHAR_BUDGET
-            for m in reversed(recent):
-                if m.get("role") == "system" and fresh is False:
-                    continue
-                line = f"[{m.get('sender')}]: {str(m.get('content') or '')[:4000]}"
-                if budget - len(line) < 0:
-                    break
-                budget -= len(line)
-                lines.append(line)
-            if lines:
-                parts.append(title + "\n" + "\n\n".join(reversed(lines)))
-        if ctx.memories:
-            # The session keeps context: only inject memories it has not seen (or that changed since).
-            seen = {} if fresh else dict(st.get("memory_seen") or {})
-            fresh_items = [m for m in ctx.memories if seen.get(m.get("id")) != m.get("updated_at")]
-            block = format_memories(fresh_items[: 60])
-            if len(block) > MEMORY_CHAR_BUDGET:
-                block = block[:MEMORY_CHAR_BUDGET] + "…"
-            if block:
-                parts.append(block)
-            for m in fresh_items:
-                seen[m.get("id")] = m.get("updated_at")
-            st["memory_seen"] = dict(list(seen.items())[-500:])
-        if ctx.attachments:
-            parts.append(
-                "[已下载的附件]\n"
-                + "\n".join(
-                    f"- {a.get('filename')} ({a.get('size', a.get('size_bytes', 0))} B, id {a.get('id')}) -> {a.get('local_path')}"
-                    for a in ctx.attachments
-                )
-            )
-        approvals_block = format_pending_approvals((ctx.raw_msg or {}).get("pending_approvals") or [])
-        if approvals_block:
-            parts.append(approvals_block)
-        parts.append(f"[来自 {ctx.sender} 的消息]\n{ctx.content}")
-        return "\n\n".join(parts)
+        return build_turn_content(ctx, self.state.setdefault(ctx.thread_id, {}), self.node_name, fresh)
 
     # ── run / control ─────────────────────────────────────────────────
     async def run(self, ctx: RunContext) -> RunResult:
@@ -590,22 +523,9 @@ class ClaudeCodeAdapter(BaseAdapter):
             return True
         return False
 
-    AUX_PROMPTS = {
-        "title": (
-            "用不超过16个汉字概括下面这段对话的主题，作为对话列表里的标题。"
-            "只输出标题本身，不要引号、标点、前缀或解释。\n\n{text}"
-        ),
-        "summary": (
-            "用中文写一段不超过300字的摘要，记录这段对话的目标、关键决定、结论和未完成事项，供以后的会话参考。"
-            "只输出摘要正文。\n\n{text}"
-        ),
-    }
-
     async def aux(self, task: str, text: str, timeout: float = 120.0) -> str:
         """Small one-shot LLM job (titles, summaries) with a cheap model, outside any session."""
-        template = self.AUX_PROMPTS.get(task)
-        if not template:
-            raise ValueError(f"unknown aux task: {task}")
+        prompt = aux_prompt(task, text)
         argv = resolve_argv([self.claude_bin, "-p", "--model", self.aux_model, "--output-format", "text"])
         cwd = os.path.expanduser(self.workdir)
         os.makedirs(cwd, exist_ok=True)
@@ -618,7 +538,7 @@ class ClaudeCodeAdapter(BaseAdapter):
             **spawn_kwargs(),
         )
         try:
-            out, err = await asyncio.wait_for(proc.communicate(template.format(text=text[:8000]).encode("utf-8")), timeout=timeout)
+            out, err = await asyncio.wait_for(proc.communicate(prompt.encode("utf-8")), timeout=timeout)
         except asyncio.TimeoutError:
             await stop_tree(proc)
             raise
