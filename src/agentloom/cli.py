@@ -115,6 +115,10 @@ def _cmd_worker(args: argparse.Namespace) -> None:
         claude_args=shlex.split(args.claude_args) if args.claude_args else [],
         yolo_policy=args.yolo_policy,
         aux_model=args.aux_model,
+        codex_bin=args.codex_bin,
+        codex_sandbox=args.codex_sandbox,
+        codex_network=args.codex_network,
+        codex_home=args.codex_home,
         prompt_via=args.cli_prompt_via,
         cli_encoding=args.cli_encoding,
         cli_cwd=args.cli_cwd,
@@ -391,7 +395,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_worker.add_argument(
         "--adapter",
         default="hermes",
-        choices=["claude", "hermes", "openai", "qwenpaw", "cli", "echo", "files"],
+        choices=["claude", "codex", "hermes", "openai", "qwenpaw", "cli", "echo", "files"],
         help="Backend agent adapter ('files' = model-free local file access inside --allow-dir)",
     )
     p_worker.add_argument("--token", default="", help="Worker or admin token")
@@ -455,7 +459,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     g_claude.add_argument("--state-dir", default="", help="Where thread→session state is kept")
     g_claude.add_argument("--policy-file", default="", help="JSON tool policy (extends built-in guard rails)")
-    g_claude.add_argument("--aux-model", default="haiku", help="Model for small one-shot jobs (thread titles, summaries)")
+    g_claude.add_argument(
+        "--aux-model", default="",
+        help="Model for small one-shot jobs (thread titles, summaries); default haiku (claude) / gpt-6-luna (codex)",
+    )
     g_claude.add_argument(
         "--yolo-policy", default="allow", choices=["ask", "allow"],
         help="In 'yolo' mode: allow (default) = auto-approve everything except hard deny rules, recorded in the "
@@ -466,6 +473,17 @@ def build_parser() -> argparse.ArgumentParser:
     g_claude.add_argument("--session-idle-close", type=int, default=1800, help="Close idle Claude processes after N seconds")
     g_claude.add_argument("--add-dir", action="append", default=[], help="Extra directory Claude may access (repeatable)")
     g_claude.add_argument("--claude-args", default="", help="Extra raw arguments passed to claude")
+    g_codex = p_worker.add_argument_group(
+        "codex adapter", "Also uses --workdir, --model, --effort, --permission-mode, --state-dir, --policy-file, "
+        "--aux-model, --yolo-policy, --max-duration, --idle-timeout and --add-dir."
+    )
+    g_codex.add_argument("--codex-bin", default="codex", help="Codex CLI executable")
+    g_codex.add_argument(
+        "--codex-sandbox", default="workspace-write", choices=["workspace-write", "read-only", "danger-full-access"],
+        help="Codex sandbox for model-generated commands (workspace-write/read-only need a working bubblewrap on Linux)",
+    )
+    g_codex.add_argument("--codex-network", action="store_true", help="Allow network access inside the Codex sandbox")
+    g_codex.add_argument("--codex-home", default="", help="CODEX_HOME for the app-server (login state, sessions)")
     p_worker.set_defaults(func=_cmd_worker)
 
     # mcp

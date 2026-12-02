@@ -148,6 +148,27 @@ def create_adapter(kind: str, **kwargs) -> BaseAdapter:
             yolo_policy=kwargs.get("yolo_policy") or "allow",
             aux_model=kwargs.get("aux_model") or "haiku",
         )
+    if normalized == "codex":
+        from agentloom.worker.adapters.codex_app import DEFAULT_AUX_MODEL, CodexAdapter
+
+        return CodexAdapter(
+            codex_bin=kwargs.get("codex_bin") or "codex",
+            workdir=kwargs.get("workdir") or "~",
+            model=kwargs.get("model") or "",
+            effort=kwargs.get("effort") or "",
+            permission_mode=kwargs.get("permission_mode") or "manual",
+            sandbox=kwargs.get("codex_sandbox") or "workspace-write",
+            network_access=bool(kwargs.get("codex_network")),
+            state_dir=kwargs.get("state_dir") or "",
+            policy_file=kwargs.get("policy_file") or "",
+            idle_timeout=int(kwargs.get("idle_timeout") or 0),
+            max_duration=int(kwargs.get("max_duration") or 0),
+            add_dirs=kwargs.get("add_dirs") or [],
+            system_prompt=kwargs.get("system_prompt") or "",
+            yolo_policy=kwargs.get("yolo_policy") or "allow",
+            aux_model=kwargs.get("aux_model") or DEFAULT_AUX_MODEL,
+            codex_home=kwargs.get("codex_home") or "",
+        )
     if normalized == "hermes":
         return HermesAdapter(
             api_url=kwargs.get("api_url"),
