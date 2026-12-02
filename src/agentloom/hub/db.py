@@ -142,6 +142,15 @@ class HubDatabase:
             if "kind" not in tok_cols:
                 # '' = legacy (operators are treated as humans, workers as agents); 'human' | 'agent'
                 conn.execute("ALTER TABLE tokens ADD COLUMN kind TEXT NOT NULL DEFAULT ''")
+            thr_cols = {row[1] for row in conn.execute("PRAGMA table_info(threads)").fetchall()}
+            for col, ddl in (
+                ("category", "TEXT NOT NULL DEFAULT ''"),
+                ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+                ("topic_source", "TEXT NOT NULL DEFAULT ''"),
+                ("usage", "TEXT NOT NULL DEFAULT '{}'"),
+            ):
+                if col not in thr_cols:
+                    conn.execute(f"ALTER TABLE threads ADD COLUMN {col} {ddl}")
             mem_cols = {row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()}
             for col, ddl in (
                 ("revision", "INTEGER NOT NULL DEFAULT 1"),
@@ -255,6 +264,10 @@ class HubDatabase:
                         "message_count": count,
                         "agent_senders": sorted(agent_senders),
                         "mentioned": sorted(mentioned),
+                        "category": (row["category"] if "category" in row.keys() else "") or "",
+                        "pinned": bool(row["pinned"]) if "pinned" in row.keys() else False,
+                        "topic_source": (row["topic_source"] if "topic_source" in row.keys() else "") or "",
+                        "usage": _loads(row["usage"], {}) if "usage" in row.keys() else {},
                         "messages": [self._row_to_message(mr) for mr in msg_rows],
                     }
                 )
@@ -317,14 +330,19 @@ class HubDatabase:
         try:
             conn.execute(
                 """
-                INSERT INTO threads (id, topic, participants, round_count, is_closed, created_at, last_activity)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO threads (id, topic, participants, round_count, is_closed, created_at, last_activity,
+                                     category, pinned, topic_source, usage)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     topic=excluded.topic,
                     participants=excluded.participants,
                     round_count=excluded.round_count,
                     is_closed=excluded.is_closed,
-                    last_activity=excluded.last_activity
+                    last_activity=excluded.last_activity,
+                    category=excluded.category,
+                    pinned=excluded.pinned,
+                    topic_source=excluded.topic_source,
+                    usage=excluded.usage
                 """,
                 thread_snap,
             )
@@ -337,14 +355,19 @@ class HubDatabase:
         try:
             conn.execute(
                 """
-                INSERT INTO threads (id, topic, participants, round_count, is_closed, created_at, last_activity)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO threads (id, topic, participants, round_count, is_closed, created_at, last_activity,
+                                     category, pinned, topic_source, usage)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     topic=excluded.topic,
                     participants=excluded.participants,
                     round_count=excluded.round_count,
                     is_closed=excluded.is_closed,
-                    last_activity=excluded.last_activity
+                    last_activity=excluded.last_activity,
+                    category=excluded.category,
+                    pinned=excluded.pinned,
+                    topic_source=excluded.topic_source,
+                    usage=excluded.usage
                 """,
                 thread_snap,
             )

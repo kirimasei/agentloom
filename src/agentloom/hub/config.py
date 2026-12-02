@@ -53,6 +53,14 @@ class HubConfig:
     inject_memory_chars: int = 6000
     #: upper bound for /api/send wait_for_reply (seconds)
     send_wait_max: int = 3600
+    #: generate a short LLM title after the first reply (needs an online node with the "aux" feature)
+    auto_title: bool = True
+    #: write a summary memory when a thread is closed
+    auto_summary: bool = True
+    #: preferred node for titles/summaries (default: the replying node, else any aux-capable node)
+    aux_agent: str = ""
+    #: move idle 杂活 (chore) threads to 归档 after N days (0 = never)
+    archive_chore_days: int = 7
 
     @property
     def db_path(self) -> str:
@@ -100,6 +108,10 @@ class HubConfig:
             inject_core_chars=_int_env("AGENTLOOM_INJECT_CORE_CHARS", d.inject_core_chars),
             inject_memory_chars=_int_env("AGENTLOOM_INJECT_MEMORY_CHARS", d.inject_memory_chars),
             send_wait_max=_int_env("AGENTLOOM_SEND_WAIT_MAX", d.send_wait_max),
+            auto_title=os.environ.get("AGENTLOOM_AUTO_TITLE", "1").lower() not in ("0", "false", "no"),
+            auto_summary=os.environ.get("AGENTLOOM_AUTO_SUMMARY", "1").lower() not in ("0", "false", "no"),
+            aux_agent=os.environ.get("AGENTLOOM_AUX_AGENT", "").strip(),
+            archive_chore_days=_int_env("AGENTLOOM_ARCHIVE_CHORE_DAYS", d.archive_chore_days),
         )
 
     def resolve_admin_token(self) -> tuple[str, bool]:

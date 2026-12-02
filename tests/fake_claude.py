@@ -39,6 +39,17 @@ mode = opt("--permission-mode", "default")
 if mode == "manual":
     mode = "default"
 
+if "--input-format" not in args:
+    # one-shot `claude -p` (aux tasks): read the prompt from stdin, print a plain-text answer
+    prompt = sys.stdin.read()
+    if "标题" in prompt:
+        print('"续签证书流程"。' if "续签" in prompt else '"测试会话标题"')
+    elif "摘要" in prompt:
+        print("摘要：本对话讨论了" + prompt.split("\n\n", 1)[-1][:40].replace("\n", " "))
+    else:
+        print("ok")
+    sys.exit(0)
+
 lock = threading.Lock()
 pending = {}
 hooks = []

@@ -28,6 +28,7 @@ from agentloom import __version__
 from agentloom.hub.auth import AuthManager, Principal
 from agentloom.hub.config import HubConfig
 from agentloom.hub.memory import find_similar, plan_dedupe, select_for_injection
+from agentloom.hub.threadmeta import CATEGORIES as THREAD_CATEGORIES, classify, clean_llm_title, rule_title
 from agentloom.hub.db import HubDatabase
 from agentloom.protocol import (
     build_mcp_config_snippet,
@@ -229,6 +230,10 @@ class Thread:
         self.agent_senders: set[str] = set()
         self.mentioned: set[str] = set()
         self.agent_hops = 0
+        self.category = ""  # work | chore | archived
+        self.pinned = False
+        self.topic_source = ""  # auto | llm | manual
+        self.usage: dict = {}
 
     @property
     def is_closed(self) -> bool:
@@ -279,7 +284,36 @@ class Thread:
             1 if self.manually_closed else 0,
             self.created_at.isoformat(),
             self.last_activity.isoformat(),
+            self.category or "",
+            1 if self.pinned else 0,
+            self.topic_source or "",
+            json.dumps(self.usage or {}, ensure_ascii=False),
         )
+
+    def add_usage(self, agent: str, meta: Optional[dict]) -> bool:
+        """Accumulate token/cost usage reported with an agent reply."""
+        if not isinstance(meta, dict):
+            return False
+        u = meta.get("usage") if isinstance(meta.get("usage"), dict) else {}
+        cost = meta.get("cost_usd")
+        if not u and not isinstance(cost, (int, float)):
+            return False
+        keys = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+
+        def _bump(d: dict) -> None:
+            for k in keys:
+                try:
+                    d[k] = int(d.get(k) or 0) + int(u.get(k) or 0)
+                except (TypeError, ValueError):
+                    pass
+            if isinstance(cost, (int, float)):
+                d["cost_usd"] = round(float(d.get("cost_usd") or 0) + float(cost), 6)
+            d["turns"] = int(d.get("turns") or 0) + 1
+
+        _bump(self.usage)
+        by = self.usage.setdefault("by_agent", {})
+        _bump(by.setdefault(agent, {}))
+        return True
 
     def to_dict(self) -> dict:
         last_msg = None
@@ -302,6 +336,10 @@ class Thread:
             "last_activity": self.last_activity.isoformat(),
             "message_count": self.message_count,
             "last_message": last_msg,
+            "category": self.category or "work",
+            "pinned": self.pinned,
+            "topic_source": self.topic_source,
+            "usage": self.usage,
         }
 
 
@@ -317,7 +355,9 @@ class SendRequest(BaseModel):
 
 
 class RenameThreadRequest(BaseModel):
-    topic: str
+    topic: Optional[str] = None
+    category: Optional[str] = None
+    pinned: Optional[bool] = None
 
 
 class ControlRequest(BaseModel):
@@ -460,6 +500,96 @@ class HubState:
         self.approval_grants: dict[str, dict] = {}
         # Admin-set per-node defaults (model/effort/permission_mode) below thread settings.
         self.node_defaults: dict[str, dict] = {}
+        # Auxiliary one-shot LLM tasks (titles, summaries) run on an aux-capable node.
+        self.aux_pending: dict[str, asyncio.Future] = {}
+        self.title_requested: set[str] = set()
+
+    async def archive_idle_chores(self, now: Optional[datetime] = None) -> int:
+        """Move 杂活 threads idle for ``archive_chore_days`` to 归档 (pinned ones stay)."""
+        if self.cfg.archive_chore_days <= 0:
+            return 0
+        horizon = (now or datetime.now(timezone.utc)) - timedelta(days=self.cfg.archive_chore_days)
+        moved = 0
+        for t in list(self.threads.values()):
+            if t.category == "chore" and not t.pinned and t.last_activity < horizon:
+                t.category = "archived"
+                await self.save_thread(t)
+                await self.broadcast_thread_update(t)
+                moved += 1
+        return moved
+
+    def pick_aux_agent(self, prefer: str = "") -> Optional[str]:
+        cands = [
+            n for n in self.agents
+            if self.is_agent_online(n)
+            and "aux" in ((((self.agents[n].get("meta") or {}).get("adapter_caps")) or {}).get("features") or [])
+        ]
+        for want in (self.cfg.aux_agent, prefer):
+            if want and want in cands:
+                return want
+        return cands[0] if cands else None
+
+    async def aux_call(self, agent: str, task: str, text: str, timeout: float = 120.0) -> Optional[str]:
+        req_id = f"aux_{secrets.token_hex(6)}"
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.aux_pending[req_id] = fut
+        try:
+            sent = await self.send_to_agent(agent, {"type": "aux_task", "request_id": req_id, "task": task, "text": text[:8000]})
+            if not sent:
+                return None
+            res = await asyncio.wait_for(fut, timeout=timeout)
+            return (res.get("text") or "").strip() if res.get("ok") else None
+        except asyncio.TimeoutError:
+            log.warning(f"aux task {task} on {agent} timed out")
+            return None
+        finally:
+            self.aux_pending.pop(req_id, None)
+
+    @staticmethod
+    def _conversation_excerpt(thread: "Thread", limit: int = 3000) -> str:
+        lines = []
+        for m in thread.messages:
+            if m.get("role") == "system":
+                continue
+            who = "回复" if m.get("role") == "agent" else "用户"
+            lines.append(f"[{who} {m.get('sender')}] {str(m.get('content') or '')[:1500]}")
+            if sum(len(x) for x in lines) > limit:
+                break
+        return "\n".join(lines)[:limit]
+
+    async def request_llm_title(self, thread: "Thread", replied_by: str = "") -> None:
+        if not self.cfg.auto_title or thread.topic_source == "manual" or thread.id in self.title_requested:
+            return
+        agent = self.pick_aux_agent(replied_by)
+        if not agent:
+            return  # try again after a later reply
+        self.title_requested.add(thread.id)
+        raw = await self.aux_call(agent, "title", self._conversation_excerpt(thread, 3000))
+        title = clean_llm_title(raw or "")
+        if not title or thread.topic_source == "manual":
+            return
+        thread.topic = title
+        thread.topic_source = "llm"
+        await self.save_thread(thread)
+        await self.broadcast_thread_update(thread)
+
+    async def summarize_thread(self, thread: "Thread") -> Optional[dict]:
+        """L2 episodic memory: a short summary of a finished thread (project scope if set, else the thread)."""
+        if not self.cfg.auto_summary or thread.message_count < 4:
+            return None
+        agent = self.pick_aux_agent()
+        if not agent:
+            return None
+        text = await self.aux_call(agent, "summary", self._conversation_excerpt(thread, 7000), timeout=180.0)
+        if not text:
+            return None
+        project = ((self.thread_settings.get(thread.id) or {}).get("") or {}).get("project", "")
+        scope = f"project:{project}" if project else f"thread:{thread.id}"
+        mem, _action = await self.save_memory(
+            scope, f"对话摘要：{thread.topic or thread.id}"[:120], text, created_by=agent, thread_id=thread.id,
+            merge_similar=False,
+        )
+        return mem
 
     # ── agent-to-agent approvals ──────────────────────────────────────
     def active_grant(self, thread_id: Optional[str]) -> Optional[dict]:
@@ -840,6 +970,13 @@ class HubState:
             t.messages = row["messages"]
             t.message_count = row["message_count"]
             t.agent_senders = set(row["agent_senders"])
+            t.category = row.get("category") or ""
+            t.pinned = bool(row.get("pinned"))
+            t.topic_source = row.get("topic_source") or ""
+            t.usage = row.get("usage") or {}
+            if not t.category:  # legacy thread: classify once from its topic
+                t.category = classify(t.topic or "", "human")
+                self.db.save_thread_sync(t.snapshot_tuple())
             t.mentioned = set(row["mentioned"])
             self.threads[t.id] = t
         self.thread_settings = self.db.load_all_thread_settings_sync()
@@ -1036,10 +1173,12 @@ class HubState:
                 raise HTTPException(status_code=403, detail="Thread outside token ACL scope")
         else:
             thread_id = thread_id or f"thread-{int(time.time())}-{secrets.token_hex(3)}"
-            thread = self.new_thread(thread_id, sender, make_topic(content))
+            thread = self.new_thread(thread_id, sender, rule_title(content) or make_topic(content))
+            thread.topic_source = "auto"
+            thread.category = classify(content, resolved_role)
             self.threads[thread_id] = thread
             await self.save_thread(thread)
-            log.info(f"New thread created: {thread_id} by {sender}")
+            log.info(f"New thread created: {thread_id} by {sender} ({thread.category})")
 
         if thread.is_closed:
             await self.broadcast_message(
@@ -1120,10 +1259,13 @@ class HubState:
         thread = self.threads.get(thread_id) if thread_id else None
         if not thread:
             thread_id = thread_id or f"thread-{int(time.time())}-{secrets.token_hex(3)}"
-            thread = self.new_thread(thread_id, sender, make_topic(content))
+            thread = self.new_thread(thread_id, sender, rule_title(content) or make_topic(content))
+            thread.topic_source = "auto"
+            thread.category = "chore"
             self.threads[thread_id] = thread
 
         msg_obj = thread.add_message(sender, content, mentions, role="agent", meta=meta)
+        thread.add_usage(sender, meta)
         if sender in self.agents:
             self.agents[sender]["stats"].record_reply()
         await self.save_thread_and_message(thread, msg_obj)
@@ -1141,6 +1283,8 @@ class HubState:
         )
         await self.broadcast_thread_update(thread)
         self.notify_thread_waiters(thread_id)
+        if thread.topic_source in ("", "auto") and thread.id not in self.title_requested:
+            asyncio.create_task(self.request_llm_title(thread, sender))
 
         if thread.is_closed:
             if not thread.manually_closed:
@@ -1242,6 +1386,10 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
                 await state.broadcast_agents_update()
             if time.time() - last_cleanup > 3600:
                 last_cleanup = time.time()
+                try:
+                    await state.archive_idle_chores()
+                except Exception as exc:
+                    log.warning(f"auto-archive failed: {exc}")
                 try:
                     cutoff = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
                     for uid in await state.db.run(state.db.stale_uploads_sync, cutoff):
@@ -1513,11 +1661,20 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
     @app.patch("/api/threads/{thread_id}")
     async def rename_thread(thread_id: str, req: RenameThreadRequest, principal: Principal = Depends(require_operator)):
         t = get_visible_thread(thread_id, principal)
-        new_topic = req.topic.strip()[:120]
-        if not new_topic:
-            raise HTTPException(status_code=400, detail="Topic cannot be empty")
-        t.topic = new_topic
-        t.last_activity = datetime.now(timezone.utc)
+        if req.topic is None and req.category is None and req.pinned is None:
+            raise HTTPException(status_code=400, detail="Nothing to update")
+        if req.topic is not None:
+            new_topic = req.topic.strip()[:120]
+            if not new_topic:
+                raise HTTPException(status_code=400, detail="Topic cannot be empty")
+            t.topic = new_topic
+            t.topic_source = "manual"  # never overwritten by automatic titles
+        if req.category is not None:
+            if req.category not in THREAD_CATEGORIES:
+                raise HTTPException(status_code=400, detail=f"category must be one of {', '.join(THREAD_CATEGORIES)}")
+            t.category = req.category
+        if req.pinned is not None:
+            t.pinned = bool(req.pinned)
         await state.save_thread(t)
         await state.broadcast_thread_update(t)
         return {"ok": True, "thread": t.to_dict()}
@@ -1547,6 +1704,7 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         await state.save_thread(t)
         await state.broadcast_message("system", f"[线程已关闭] ({reason})", [], thread_id, role="system", thread=t)
         await state.broadcast_thread_update(t)
+        asyncio.create_task(state.summarize_thread(t))
         return {"ok": True}
 
     @app.post("/api/thread/{thread_id}/reopen")
@@ -2377,6 +2535,12 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
                     role="system",
                     thread=target_thread,
                 )
+            return
+
+        if msg_type == "aux_result":
+            fut = state.aux_pending.get(str(msg.get("request_id") or ""))
+            if fut and not fut.done():
+                fut.set_result(msg)
             return
 
         if msg_type == "approval_decide":

@@ -21,6 +21,7 @@ import time
 import uuid
 from typing import Optional
 
+from agentloom.procutil import resolve_argv, spawn_kwargs, stop_tree
 from agentloom.protocol import format_memories, format_pending_approvals
 from agentloom.worker.adapters import BaseAdapter, RunContext, RunResult, UnsolicitedHandler
 from agentloom.worker.claude.policy import ToolPolicy
@@ -116,8 +117,10 @@ class ClaudeCodeAdapter(BaseAdapter):
         extra_args: Optional[list[str]] = None,
         system_prompt: str = "",
         yolo_policy: str = "allow",
+        aux_model: str = "haiku",
     ):
         self.claude_bin = claude_bin
+        self.aux_model = (aux_model or "haiku").strip()
         self.workdir = workdir or "~"
         self.default_model = model or ""
         self.default_effort = effort or ""
@@ -175,7 +178,7 @@ class ClaudeCodeAdapter(BaseAdapter):
             "models": MODELS,
             "efforts": EFFORTS,
             "permission_modes": PERMISSION_MODES,
-            "features": ["stream_events", "approvals", "interrupt", "sessions", "settings", "cwd", "fs"],
+            "features": ["stream_events", "approvals", "interrupt", "sessions", "settings", "cwd", "fs", "aux"],
             "defaults": {
                 "model": self.default_model,
                 "effort": self.default_effort,
@@ -586,6 +589,40 @@ class ClaudeCodeAdapter(BaseAdapter):
             await sess.interrupt()
             return True
         return False
+
+    AUX_PROMPTS = {
+        "title": (
+            "用不超过16个汉字概括下面这段对话的主题，作为对话列表里的标题。"
+            "只输出标题本身，不要引号、标点、前缀或解释。\n\n{text}"
+        ),
+        "summary": (
+            "用中文写一段不超过300字的摘要，记录这段对话的目标、关键决定、结论和未完成事项，供以后的会话参考。"
+            "只输出摘要正文。\n\n{text}"
+        ),
+    }
+
+    async def aux(self, task: str, text: str, timeout: float = 120.0) -> str:
+        """Small one-shot LLM job (titles, summaries) with a cheap model, outside any session."""
+        template = self.AUX_PROMPTS.get(task)
+        if not template:
+            raise ValueError(f"unknown aux task: {task}")
+        argv = resolve_argv([self.claude_bin, "-p", "--model", self.aux_model, "--output-format", "text"])
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=os.path.expanduser(self.workdir),
+            **spawn_kwargs(),
+        )
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(template.format(text=text[:8000]).encode("utf-8")), timeout=timeout)
+        except asyncio.TimeoutError:
+            await stop_tree(proc)
+            raise
+        if proc.returncode != 0:
+            raise RuntimeError(f"claude exited {proc.returncode}: {err.decode('utf-8', 'replace')[:300]}")
+        return out.decode("utf-8", "replace").strip()
 
     def _needs_restart(self, sess: ClaudeSession, eff: dict) -> bool:
         """Settings that can only change by restarting the CLI (resumed with --resume, context kept)."""

@@ -426,6 +426,8 @@ class WorkerRunner:
                     fut = self._pending_approvals.get(msg.get("request_id") or "")
                     if fut and not fut.done():
                         fut.set_result(msg)
+                elif msg_type == "aux_task":
+                    asyncio.create_task(self._handle_aux(msg))
                 elif msg_type == "memory_ack":
                     fut = self._memory_acks.get(msg.get("request_id") or "")
                     if fut and not fut.done():
@@ -677,6 +679,20 @@ class WorkerRunner:
         for idx in range(0, len(parts), 2):
             parts[idx] = ARTIFACT_UPLOAD_PATTERN.sub(_replace, parts[idx])
         return "".join(parts), receipts
+
+    async def _handle_aux(self, msg: dict) -> None:
+        """One-shot helper jobs requested by the hub (thread titles, summaries)."""
+        req_id = msg.get("request_id") or ""
+        fn = getattr(self.adapter, "aux", None)
+        if fn is None:
+            await self.send_json({"type": "aux_result", "request_id": req_id, "ok": False, "error": "not supported"})
+            return
+        try:
+            text = await fn(str(msg.get("task") or ""), str(msg.get("text") or ""))
+            await self.send_json({"type": "aux_result", "request_id": req_id, "ok": bool(text), "text": text or ""})
+        except Exception as exc:
+            log.warning(f"aux task {msg.get('task')} failed: {exc}")
+            await self.send_json({"type": "aux_result", "request_id": req_id, "ok": False, "error": str(exc)[:300]})
 
     async def _process_approval_directives(self, reply: str, thread_id: str) -> str:
         """Forward [[APPROVE|REJECT: apr_id | why]] lines to the hub (it enforces the human grant rules)."""

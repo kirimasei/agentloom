@@ -114,6 +114,7 @@ def _cmd_worker(args: argparse.Namespace) -> None:
         add_dirs=[d for d in (args.add_dir or []) if d],
         claude_args=shlex.split(args.claude_args) if args.claude_args else [],
         yolo_policy=args.yolo_policy,
+        aux_model=args.aux_model,
         prompt_via=args.cli_prompt_via,
         cli_encoding=args.cli_encoding,
         cli_cwd=args.cli_cwd,
@@ -450,6 +451,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     g_claude.add_argument("--state-dir", default="", help="Where thread→session state is kept")
     g_claude.add_argument("--policy-file", default="", help="JSON tool policy (extends built-in guard rails)")
+    g_claude.add_argument("--aux-model", default="haiku", help="Model for small one-shot jobs (thread titles, summaries)")
     g_claude.add_argument(
         "--yolo-policy", default="allow", choices=["ask", "allow"],
         help="In 'yolo' mode: allow (default) = auto-approve everything except hard deny rules, recorded in the "
