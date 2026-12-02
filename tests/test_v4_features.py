@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import socket
-import sys
 
 import httpx
 import pytest
@@ -19,6 +18,7 @@ from agentloom.transfer import download_artifact_async, upload_file_async
 from agentloom.worker.adapters import BaseAdapter
 from agentloom.worker.adapters.claude_code import ClaudeCodeAdapter
 from agentloom.worker.runner import WorkerRunner
+from fakebin import make_fake_cli
 
 FAKE = os.path.join(os.path.dirname(__file__), "fake_claude.py")
 ADMIN = "v4-admin"
@@ -91,11 +91,11 @@ class Hub:
 
 
 def claude_adapter(tmp_path, **kw):
-    wrapper = tmp_path / "claude"
-    wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {FAKE} \"$@\"\n")
-    wrapper.chmod(0o755)
     return ClaudeCodeAdapter(
-        claude_bin=str(wrapper), workdir=str(tmp_path / "work"), state_dir=str(tmp_path / "state"), **kw
+        claude_bin=make_fake_cli(tmp_path, "claude", FAKE),
+        workdir=str(tmp_path / "work"),
+        state_dir=str(tmp_path / "state"),
+        **kw,
     )
 
 
@@ -379,7 +379,7 @@ async def test_workspace_file_panel_relay(tmp_path):
         adapter = claude_adapter(tmp_path)
         work = tmp_path / "work"
         (work / "pkg").mkdir(parents=True)
-        (work / "pkg" / "mod.py").write_text("x = 1\n")
+        (work / "pkg" / "mod.py").write_text("x = 1\n", newline="\n")
         await hub.worker("cc", adapter)
         H = {"X-Token": ADMIN}
         async with httpx.AsyncClient(timeout=30) as c:

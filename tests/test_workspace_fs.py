@@ -12,14 +12,17 @@ from agentloom.worker.fs import FSError, WorkspaceFS
 def ws(tmp_path):
     root = tmp_path / "proj"
     (root / "src").mkdir(parents=True)
-    (root / "src" / "app.py").write_text("print('hi')\n")
-    (root / "README.md").write_text("# demo\n")
+    (root / "src" / "app.py").write_text("print('hi')\n", newline="\n")
+    (root / "README.md").write_text("# demo\n", newline="\n")
     (root / "img.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 20)
     (root / "blob.bin").write_bytes(b"\x00\x01\x02" * 100)
     (root / "secrets").mkdir()
     (root / "secrets" / "key.txt").write_text("TOPSECRET")
     (tmp_path / "outside.txt").write_text("nope")
-    os.symlink(tmp_path / "outside.txt", root / "escape.txt")
+    try:
+        os.symlink(tmp_path / "outside.txt", root / "escape.txt")
+    except OSError:
+        pass  # Windows without Developer Mode / SeCreateSymbolicLinkPrivilege
     policy = ToolPolicy(deny_paths=[str(root / "secrets")], protected_write=[str(root / "README.md")],
                         ask_paths=[str(root / "src" / "conf")])
     return WorkspaceFS(policy), [str(root)], root
@@ -49,7 +52,8 @@ def test_read_text_image_binary(ws):
 
 def test_confinement_and_policy(ws):
     fs, roots, root = ws
-    for bad in ("../outside.txt", "escape.txt", "/etc/passwd"):
+    bad_paths = ["../outside.txt", "/etc/passwd"] + (["escape.txt"] if (root / "escape.txt").is_symlink() else [])
+    for bad in bad_paths:
         with pytest.raises(FSError):
             fs.read(roots, bad)
     with pytest.raises(FSError):

@@ -129,6 +129,101 @@ async def test_cli_adapter_incremental_utf8_and_stdin(tmp_path):
     assert out == "中文\n第二行" and "\ufffd" not in "".join(chunks)
 
 
+async def test_cli_adapter_missing_executable_reports_error(tmp_path):
+    adapter = CLIExecAdapter(command=f'"{tmp_path / "no-such-tool.exe"}" {{prompt}}', timeout=10)
+    out = await adapter.invoke("hi", "t", "s", {})
+    assert out.startswith("[CLI 执行错误]")
+
+
+async def test_cli_adapter_total_timeout_stops_process_tree(tmp_path):
+    script = tmp_path / "spawner.py"
+    script.write_text(
+        "import subprocess,sys,time\n"
+        "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'])\n"
+        "print(child.pid, flush=True)\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    adapter = CLIExecAdapter(command=f'"{PY}" "{script}" {{prompt}}', prompt_via="stdin", timeout=2)
+    out = await adapter.invoke("x", "t", "s", {})
+    assert "已中止" in out
+    child_pid = int(out.split()[0])
+    for _ in range(50):
+        if not _pid_alive(child_pid):
+            break
+        await asyncio.sleep(0.1)
+    assert not _pid_alive(child_pid)
+
+
+def _pid_alive(pid: int) -> bool:
+    if sys.platform.startswith("win"):
+        import subprocess
+
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
+        return str(pid) in out
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:  # a zombie still answers kill(0); it has exited for our purposes
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+            return f.read().split(")")[-1].split()[0] != "Z"
+    except OSError:
+        return True
+
+
+def test_zip_directory_skips_secrets_and_enforces_limits(tmp_path):
+    from agentloom.transfer import TransferError, zip_directory
+
+    src = tmp_path / "proj"
+    (src / ".git").mkdir(parents=True)
+    (src / ".git" / "HEAD").write_text("ref", encoding="utf-8")
+    (src / "main.py").write_text("print(1)", encoding="utf-8")
+    (src / "worker.token").write_text("secret", encoding="utf-8")
+    zpath, count, skipped = zip_directory(str(src))
+    try:
+        names = zipfile.ZipFile(zpath).namelist()
+        assert count == 1 and [n.replace("\\", "/") for n in names] == ["proj/main.py"]
+        assert any("worker.token" in s for s in skipped)
+    finally:
+        os.remove(zpath)
+
+    big = tmp_path / "big"
+    big.mkdir()
+    (big / "rand.bin").write_bytes(os.urandom(300 * 1024))
+    dest = tmp_path / "out.zip"
+    with pytest.raises(TransferError, match="exceeds"):
+        zip_directory(str(big), str(dest), max_bytes=100 * 1024)
+    assert not dest.exists()
+    with pytest.raises(TransferError, match="more than"):
+        zip_directory(str(_many_files(tmp_path / "many", 3)), str(dest), max_files=2)
+    assert not dest.exists()
+
+
+def _many_files(path, n):
+    path.mkdir()
+    for i in range(n):
+        (path / f"f{i}.txt").write_text(str(i), encoding="utf-8")
+    return path
+
+
+def test_files_adapter_requires_roots():
+    with pytest.raises(ValueError):
+        FileOpsAdapter([])
+
+
+def test_worker_cli_accepts_artifact_outbox_dir(tmp_path):
+    from agentloom.cli import build_parser
+
+    args = build_parser().parse_args(
+        ["worker", "--name", "w", "--server", "ws://127.0.0.1:1/ws", "--adapter", "echo",
+         "--artifact-outbox-dir", str(tmp_path / "out")]
+    )
+    assert args.artifact_outbox_dir == str(tmp_path / "out")
+
+
 def test_pid_file(tmp_path):
     p = tmp_path / "w.pid"
     acquire_pid_file(str(p))

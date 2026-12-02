@@ -216,7 +216,9 @@ while True:
         result("read ok" if ran else "read blocked")
         continue
     if "WHOAMI" in content:
-        who = f"effort={opt('--effort', '')}|pid={os.getpid()}"
+        # behind the Windows node shim the session's process is our parent
+        launched_pid = os.getppid() if os.environ.get("AGENTLOOM_FAKE_VIA_SHIM") else os.getpid()
+        who = f"effort={opt('--effort', '')}|pid={launched_pid}"
         text_block(who)
         result(who)
         continue

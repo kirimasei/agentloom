@@ -2,22 +2,18 @@
 
 import asyncio
 import os
-import sys
 
 import pytest
 
 from agentloom.worker.claude.policy import ToolPolicy
 from agentloom.worker.claude.session import ClaudeSession, ClaudeSessionError, ResumeFailedError, SessionSpec
+from fakebin import make_fake_cli
 
 FAKE = os.path.join(os.path.dirname(__file__), "fake_claude.py")
 
 
 def make_spec(tmp_path, **kw):
-    wrapper = tmp_path / "claude"
-    if not wrapper.exists():
-        wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {FAKE} \"$@\"\n")
-        wrapper.chmod(0o755)
-    return SessionSpec(claude_bin=str(wrapper), cwd=str(tmp_path), **kw)
+    return SessionSpec(claude_bin=make_fake_cli(tmp_path, "claude", FAKE), cwd=str(tmp_path), **kw)
 
 
 async def test_basic_turn_and_events(tmp_path):
