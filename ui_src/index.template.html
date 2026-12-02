@@ -28,6 +28,16 @@ button{cursor:pointer}
 #new:hover{background:var(--hover)}#new i{color:var(--acc);font-style:normal;font-size:18px;line-height:1}
 #ts{margin:0 12px 8px;border:1px solid var(--line);background:var(--bg);border-radius:9px;padding:6px 10px;font-size:14px}
 #tl{flex:1;overflow:auto;padding:0 6px 10px}
+#tabs{display:flex;gap:4px;padding:2px 10px 6px}#tabs button{flex:1;border:1px solid var(--line);background:none;border-radius:8px;padding:3px 0;font-size:12.5px;color:var(--soft);cursor:pointer}
+#tabs button.on{background:var(--hover);color:var(--ink);font-weight:600}#tabs small{margin-left:4px;background:var(--acc,#c96442);color:#fff;border-radius:99px;padding:0 5px;font-size:10.5px}
+.ti small.cat{font-size:10.5px;border:1px solid var(--line);border-radius:6px;padding:0 4px;color:var(--soft)}
+#tmenu{position:fixed;z-index:50;background:var(--bg,#fff);border:1px solid var(--line);border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.15);padding:4px;display:grid;min-width:150px}
+#tmenu button{background:none;border:0;text-align:left;padding:6px 10px;border-radius:6px;font-size:13px;color:var(--ink);cursor:pointer}#tmenu button:hover{background:var(--hover)}
+#quota{padding:4px 8px 6px;display:grid;gap:3px}#quota .qh{display:flex;justify-content:space-between;align-items:baseline;font-size:12px;color:var(--soft)}
+#quota .qn{background:none;border:0;padding:0;font-size:12px;color:var(--ink);font-weight:600;cursor:pointer}
+#quota .qb{display:grid;grid-template-columns:3.2em 1fr;gap:2px 6px;align-items:center;font-size:11.5px;color:var(--soft)}#quota .qb em{grid-column:2;font-style:normal}
+#quota .qb i{display:block;height:6px;border-radius:99px;background:var(--line);overflow:hidden}#quota .qb i b{display:block;height:100%;background:#3e8e5e}
+#quota .qb i.mid b{background:#d99a00}#quota .qb i.hi b{background:#d1453b}
 .grp{margin-top:6px}
 .gh{display:flex;align-items:center;gap:6px;width:100%;border:0;background:none;padding:6px 8px 3px;font-size:12px;color:var(--dim);font-weight:600;letter-spacing:.02em;text-align:left}
 .gh small{margin-left:auto;font-weight:400}
@@ -219,12 +229,14 @@ legend{padding:0 6px;font-weight:600}
  <div class="brand"><svg width="22" height="22" viewBox="0 0 30 30"><g stroke-width="2.8" stroke-linecap="round" fill="none"><path d="M7 4v22" stroke="#c96442"/><path d="M15 4v22" stroke="#3e63dd"/><path d="M23 4v22" stroke="#d99a00"/><path d="M3 11h8M19 11h8M11 19h8" stroke="currentColor"/></g></svg>AgentLoom<button type="button" class="ib" id="hide" title="收起侧栏">⟨</button></div>
  <button type="button" id="new"><i>＋</i>新对话</button>
  <input id="ts" type="search" placeholder="搜索对话" aria-label="搜索对话">
+ <div id="tabs" role="tablist"></div>
  <div id="tl"></div>
- <div id="foot"><div id="agents"></div>
+ <div id="foot"><div id="quota" hidden></div><div id="agents"></div>
   <button type="button" class="fb" id="srch">⌕ 搜索全部消息</button>
   <button type="button" class="fb" id="mem">◈ 共享记忆</button>
   <button type="button" class="fb" id="tk" hidden>◇ 凭证管理</button>
   <button type="button" class="fb" id="nodes" hidden>⚙ 节点设置</button>
+  <button type="button" class="fb" id="qtog" hidden>▤ 额度条</button>
   <button type="button" class="fb" id="th">◐ 主题</button>
   <button type="button" class="fb" id="who" title="修改显示昵称"></button>
   <button type="button" class="fb" id="out">⎋ 退出登录</button></div>
@@ -262,6 +274,7 @@ legend{padding:0 6px;font-weight:600}
 <div class="grid4"><label class="fld">名称<input id="tn" placeholder="alice-mcp"></label><label class="fld">角色<select id="tr"><option value="operator">operator（协作）</option><option value="worker">worker（节点）</option><option value="admin">admin（管理）</option></select></label><label class="fld">允许的节点（逗号分隔，* 为全部）<input id="ta" value="*"></label><label class="fld">使用者<select id="tkind"><option value="">按角色默认（operator=人，worker=智能体）</option><option value="human">人类</option><option value="agent">智能体（MCP 客户端等，审批受互审规则约束）</option></select></label></div>
 <div class="row2"><button type="button" class="btn pri" id="mk">签发</button></div><div id="iss"></div><div class="dlist" id="tkl"></div><button type="button" class="btn" id="tkx">关闭</button></dialog>
 
+<div id="tmenu" hidden></div>
 <dialog id="agd" class="wide"><h2 id="agh">节点设置</h2><label class="fld">节点<select id="agsel"></select></label>
 <h3 style="margin:12px 0 4px;font-size:14px">显示标签</h3><p class="hint">持久保存，并覆盖节点自己上报的标签（节点重连、Hub 重启都不会丢）。留空则使用节点上报的值。</p>
 <div class="grid4"><label class="fld">地区 / 用途<input id="agr" maxlength="80" placeholder="甲骨文B · 主力Claude"></label><label class="fld">缩写（2 个字符）<input id="agm" maxlength="2" placeholder="OB"></label><label class="fld">颜色<input id="agc" maxlength="7" placeholder="#f97316"></label></div>
