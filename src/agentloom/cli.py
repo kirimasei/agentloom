@@ -142,6 +142,7 @@ def _cmd_worker(args: argparse.Namespace) -> None:
         verbose=args.verbose,
         max_artifact_mb=args.max_artifact_mb,
         artifact_inbox_dir=args.artifact_inbox_dir,
+        artifact_outbox_dir=args.artifact_outbox_dir,
         auto_download_recent=args.auto_download_recent,
         max_inline_reply=args.max_inline_reply,
         upload_roots=allow_dirs,
@@ -437,6 +438,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_worker.add_argument("--verbose", action="store_true", help="Enable debug logging")
     p_worker.add_argument("--max-artifact-mb", type=int, default=4096, help="Max artifact size (MB) for worker bridge")
     p_worker.add_argument("--artifact-inbox-dir", default=None, help="Directory for auto-downloaded thread artifacts")
+    p_worker.add_argument(
+        "--artifact-outbox-dir", default=None, help="Scratch dir the agent may write generated files to (always uploadable)"
+    )
     p_worker.add_argument("--auto-download-recent", type=int, default=10, help="Auto-download this many recent thread files")
     p_worker.add_argument("--max-inline-reply", type=int, default=200000, help="Replies longer than this are uploaded as a file")
     g_claude = p_worker.add_argument_group("claude adapter")

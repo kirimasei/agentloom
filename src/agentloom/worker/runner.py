@@ -165,6 +165,7 @@ class WorkerRunner:
         verbose: bool = False,
         max_artifact_mb: int = 2048,
         artifact_inbox_dir: Optional[str] = None,
+        artifact_outbox_dir: Optional[str] = None,
         auto_download_artifacts: bool = True,
         auto_download_recent: int = 10,
         max_inline_reply: int = 200_000,
@@ -195,7 +196,11 @@ class WorkerRunner:
         # Authorized directories for [[ARTIFACT_UPLOAD]] (empty = unrestricted; secrets are always refused).
         self.upload_roots = [pathutil.real(r) for r in (upload_roots or []) if r and r.strip()]
         # Scratch dir the model may write generated files to (always uploadable).
-        self.outbox_dir = os.path.join(tempfile.gettempdir(), "agentloom-outbox")
+        self.outbox_dir = (
+            os.path.abspath(os.path.expanduser(artifact_outbox_dir))
+            if artifact_outbox_dir
+            else os.path.join(tempfile.gettempdir(), "agentloom-outbox")
+        )
         if self.upload_roots:
             os.makedirs(self.outbox_dir, exist_ok=True)
         self._loop: Optional[asyncio.AbstractEventLoop] = None

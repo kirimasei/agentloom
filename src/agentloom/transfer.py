@@ -27,6 +27,7 @@ from agentloom.protocol import is_sensitive_artifact_path, sanitize_artifact_fil
 
 CHUNK_SIZE = 8 * 1024 * 1024
 LEGACY_MAX_BYTES = 48 * 1024 * 1024
+ZIP_MAX_FILES = 50_000
 ProgressCallback = Callable[[int, int], Any]
 
 
@@ -51,39 +52,58 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def zip_directory(src_dir: str, dest_zip: Optional[str] = None) -> tuple[str, int, list[str]]:
-    """Zip ``src_dir`` (skipping credential files and VCS/cache dirs). Returns (zip_path, files, skipped)."""
+def zip_directory(
+    src_dir: str, dest_zip: Optional[str] = None, max_bytes: int = 0, max_files: int = 0
+) -> tuple[str, int, list[str]]:
+    """Zip ``src_dir`` (skipping credential files and VCS/cache dirs). Returns (zip_path, files, skipped).
+
+    With ``max_bytes`` / ``max_files`` the archive is abandoned (and removed) as soon as a limit is hit.
+    """
     src = os.path.abspath(os.path.expanduser(src_dir))
     if dest_zip is None:
         fd, dest_zip = tempfile.mkstemp(prefix="agentloom-", suffix=".zip")
         os.close(fd)
     skipped: list[str] = []
     count = 0
+    raw_total = 0
     skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv", ".pytest_cache", ".mypy_cache"}
-    with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
-        for root, dirs, files in os.walk(src):
-            dirs[:] = [d for d in dirs if d not in skip_dirs]
-            for fn in files:
-                full = os.path.join(root, fn)
-                rel = os.path.relpath(full, os.path.dirname(src))
-                if is_sensitive_artifact_path(full):
-                    skipped.append(rel)
-                    continue
-                if os.path.islink(full) or not os.path.isfile(full):
-                    continue
-                zf.write(full, rel)
-                count += 1
+    try:
+        with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+            for root, dirs, files in os.walk(src):
+                dirs[:] = [d for d in dirs if d not in skip_dirs]
+                for fn in files:
+                    full = os.path.join(root, fn)
+                    rel = os.path.relpath(full, os.path.dirname(src))
+                    if is_sensitive_artifact_path(full):
+                        skipped.append(rel)
+                        continue
+                    if os.path.islink(full) or not os.path.isfile(full):
+                        continue
+                    count += 1
+                    if max_files and count > max_files:
+                        raise TransferError(f"directory has more than {max_files} files")
+                    zf.write(full, rel)
+                    raw_total += os.path.getsize(full)
+                    # compressed size is only known once flushed; raw input is checked against a 4x margin
+                    if max_bytes and (raw_total > max_bytes * 4 or os.path.getsize(dest_zip) > max_bytes):
+                        raise TransferError(f"archive exceeds {max_bytes // (1024 * 1024)} MB limit")
+        if max_bytes and os.path.getsize(dest_zip) > max_bytes:
+            raise TransferError(f"archive exceeds {max_bytes // (1024 * 1024)} MB limit")
+    except BaseException:
+        with _suppress():
+            os.remove(dest_zip)
+        raise
     return dest_zip, count, skipped
 
 
-def prepare_upload_source(path: str) -> tuple[str, str, bool, str]:
+def prepare_upload_source(path: str, max_bytes: int = 0) -> tuple[str, str, bool, str]:
     """Resolve a path for upload. Returns (file_path, default_name, is_temp, note)."""
     full = os.path.abspath(os.path.expanduser(path))
     deny = is_sensitive_artifact_path(full)
     if deny:
         raise TransferError(deny)
     if os.path.isdir(full):
-        zpath, count, skipped = zip_directory(full)
+        zpath, count, skipped = zip_directory(full, max_bytes=max_bytes, max_files=ZIP_MAX_FILES)
         note = f"目录已打包为 zip（{count} 个文件" + (f"，跳过 {len(skipped)} 个敏感文件" if skipped else "") + "）"
         return zpath, (os.path.basename(full.rstrip("/")) or "folder") + ".zip", True, note
     if not os.path.isfile(full):
@@ -105,7 +125,7 @@ async def upload_file_async(
     max_bytes: int = 0,
 ) -> dict:
     """Upload a file or directory to the hub; returns the artifact metadata."""
-    src, default_name, is_temp, note = prepare_upload_source(path)
+    src, default_name, is_temp, note = prepare_upload_source(path, max_bytes=max_bytes)
     try:
         size = os.path.getsize(src)
         if max_bytes and size > max_bytes:

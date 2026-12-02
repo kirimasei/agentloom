@@ -607,12 +607,14 @@ class ClaudeCodeAdapter(BaseAdapter):
         if not template:
             raise ValueError(f"unknown aux task: {task}")
         argv = resolve_argv([self.claude_bin, "-p", "--model", self.aux_model, "--output-format", "text"])
+        cwd = os.path.expanduser(self.workdir)
+        os.makedirs(cwd, exist_ok=True)
         proc = await asyncio.create_subprocess_exec(
             *argv,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            cwd=os.path.expanduser(self.workdir),
+            cwd=cwd,
             **spawn_kwargs(),
         )
         try:
