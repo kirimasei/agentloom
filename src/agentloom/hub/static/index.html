@@ -362,19 +362,24 @@ function lineDiff(a,b){const A=String(a??'').split('\n'),B=String(b??'').split('
 function diffBlock(lines){const keep=new Array(lines.length).fill(false);lines.forEach((l,i)=>{if(l[0]!=='c')for(let k=Math.max(0,i-3);k<=Math.min(lines.length-1,i+3);k++)keep[k]=true});
  let h='',skipped=0;lines.slice(0,4000).forEach((l,i)=>{if(!keep[i]){skipped++;return}if(skipped){h+=`<div class="h">⋯ ${skipped} 行未改动</div>`;skipped=0}h+=`<div class="${l[0]}">${l[0]==='a'?'+':l[0]==='d'?'-':' '} ${esc(l[1])}</div>`});
  if(skipped)h+=`<div class="h">⋯ ${skipped} 行未改动</div>`;return`<div class="diff">${h}</div>`}
-function editDiff(n,i){let lines=[];if(n==='Edit')lines=lineDiff(i.old_string,i.new_string);else if(n==='MultiEdit'&&Array.isArray(i.edits))i.edits.forEach((e,k)=>{if(k)lines.push(['h','']);lines=lines.concat(lineDiff(e.old_string,e.new_string))});else if(n==='Write')lines=String(i.content??'').split('\n').map(l=>['a',l]);
+const isEditTool=n=>n==='Edit'||n==='MultiEdit'||n==='Write'||n==='ApplyPatch';
+function patchLines(changes){const out=[];(changes||[]).forEach(c=>{out.push(['h',c.path||'']);const kind=c.kind||'update';
+ for(const l of String(c.diff??'').split('\n')){if(l.startsWith('+++')||l.startsWith('---')||l.startsWith('\\'))continue;
+  if(l.startsWith('@@'))out.push(['h',l]);else if(l.startsWith('+'))out.push(['a',l.slice(1)]);else if(l.startsWith('-'))out.push(['d',l.slice(1)]);
+  else if(l.startsWith(' '))out.push(['c',l.slice(1)]);else if(l)out.push([kind==='add'?'a':kind==='delete'?'d':'c',l])}});return out}
+function editDiff(n,i){let lines=[];if(n==='Edit')lines=lineDiff(i.old_string,i.new_string);else if(n==='MultiEdit'&&Array.isArray(i.edits))i.edits.forEach((e,k)=>{if(k)lines.push(['h','']);lines=lines.concat(lineDiff(e.old_string,e.new_string))});else if(n==='Write')lines=String(i.content??'').split('\n').map(l=>['a',l]);else if(n==='ApplyPatch'&&Array.isArray(i.changes))lines=patchLines(i.changes);
  const a=lines.filter(l=>l[0]==='a').length,d=lines.filter(l=>l[0]==='d').length;return{lines,a,d}}
 function diffHtml(a,b){return diffBlock(lineDiff(a,b))}
 function todoList(todos){return`<ul class="todo">${todos.map(t=>`<li class="${esc(t.status||'')}"><span>${t.status==='completed'?'☑':t.status==='in_progress'?'◐':'☐'}</span><span>${esc(t.status==='in_progress'&&t.activeForm?t.activeForm:t.content||'')}</span></li>`).join('')}</ul>`}
 function toolDetail(name,i){const n=String(name||'');if(i._raw)return`<pre>${esc(clip(i._raw,4000))}</pre>`;
  if(n==='Bash'||n==='PowerShell')return`<pre>$ ${esc(i.command||'')}</pre>${i.description?`<div class="note">${esc(i.description)}</div>`:''}`;
- if(n==='Edit'||n==='MultiEdit'||n==='Write')return diffBlock(editDiff(n,i).lines);
+ if(isEditTool(n))return diffBlock(editDiff(n,i).lines);
  if(n==='TodoWrite'&&Array.isArray(i.todos))return todoList(i.todos);
  if(n==='Read'||n==='Glob'||n==='Grep'||n==='WebSearch'||n==='WebFetch')return'';
  return`<pre>${esc(clip(JSON.stringify(i,null,2),4000))}</pre>`}
 function toolCard(x){const inp=parseInput(x.input),n=String(x.name||''),st=x.status||'done',k=x.id||'';
  if(n==='TodoWrite'&&Array.isArray(inp.todos))return`<div class="tr ${st}"><summary style="display:flex;gap:8px;align-items:center;list-style:none"><span class="dt"></span><b>更新待办</b></summary>${todoList(inp.todos)}</div>`;
- let extra='';if(n==='Edit'||n==='MultiEdit'||n==='Write'){const d=editDiff(n,inp);extra=`<span class="cnt"><span class="a">+${d.a}</span> <span class="d">−${d.d}</span></span>`}
+ let extra='';if(isEditTool(n)){const d=editDiff(n,inp);extra=`<span class="cnt"><span class="a">+${d.a}</span> <span class="d">−${d.d}</span></span>`}
  const out=x.output?`<div class="lbl">${st==='error'?'错误':'结果'}</div><pre>${esc(clip(x.output,6000))}</pre>`:'';
  return`<details class="tr ${st}${x.parent?' sub':''}" data-k="${esc(k)}"${openTools.has(k)?' open':''}><summary><span class="dt"></span><b>${esc(toolLabel(n))}</b><code>${esc(toolSummary(n,inp))}</code>${extra}<span class="chev">▾</span></summary><div class="tb">${toolDetail(n,inp)}${out}</div></details>`}
 
@@ -401,7 +406,7 @@ function aprCard(a,inline){const p=a.payload||{},opts=p.options||['allow_once','
  const inp=parseInput(p.input||{}),n=p.tool_name||'';
  const verb={Bash:'运行命令',PowerShell:'运行命令',Edit:'修改文件',MultiEdit:'修改文件',Write:'写入文件',Read:'读取文件',WebFetch:'访问网页',WebSearch:'搜索网络',Glob:'查找文件',Grep:'搜索内容'}[n]||('使用 '+toolLabel(n));
  const title=isTool?`${esc(a.target_agent)} 想要${verb}`:esc(a.summary||a.action);
- let detail='';if(isTool){if(n==='Bash'||n==='PowerShell')detail=`<pre class="pre">$ ${esc(clip(inp.command||'',3000))}</pre>`;else if(n==='Edit'||n==='MultiEdit'||n==='Write')detail=`<div class="note">${esc(inp.file_path||'')}</div>${diffBlock(editDiff(n,inp).lines)}`;else detail=`<pre class="pre">${esc(clip(toolSummary(n,inp),1200))}</pre>`}
+ let detail='';if(isTool){if(n==='Bash'||n==='PowerShell')detail=`<pre class="pre">$ ${esc(clip(inp.command||'',3000))}</pre>`;else if(isEditTool(n))detail=`<div class="note">${esc(inp.file_path||'')}</div>${diffBlock(editDiff(n,inp).lines)}`;else detail=`<pre class="pre">${esc(clip(toolSummary(n,inp),1200))}</pre>`}
  else detail=`<div class="note">${esc(a.requester)} 请求执行 ${esc(a.action)}</div>`;
  const always=(n==='Bash'||n==='PowerShell')?'总是允许这条命令':(inp.file_path||inp.notebook_path||inp.path)?'总是允许此文件':inp.url?'总是允许此网址':'总是允许此工具';
  const lbl={allow_once:'允许',allow_always:always,deny:'拒绝'},key={allow_once:'1',allow_always:'2',deny:'3'};

@@ -127,6 +127,17 @@ assert.ok(!card.includes('<script>a') && !card.includes('<iframe>') && !card.inc
 assert.ok(card.includes('<div class="d">') && card.includes('<div class="a">') && card.includes('+1') && card.includes('−1'), 'Edit renders a line diff with counts');
 assert.equal(sandbox.toolSummary('Bash', { command: 'ls -la' }), 'ls -la');
 assert.equal(sandbox.toolSummary('Read', { file_path: '/etc/hosts' }), '/etc/hosts');
+// Codex file changes arrive as unified diffs
+const patch = { file_path: 'src/a.py', changes: [
+  { path: 'src/a.py', kind: 'update', diff: '--- a/src/a.py\n+++ b/src/a.py\n@@ -1,2 +1,2 @@\n keep\n-old <b>\n+new\n' },
+  { path: 'src/new.py', kind: 'add', diff: 'print(1)\n' },
+] };
+const pd = sandbox.editDiff('ApplyPatch', patch);
+assert.equal(pd.a, 2, 'ApplyPatch counts added lines (update + new file)');
+assert.equal(pd.d, 1, 'ApplyPatch counts removed lines');
+const pHtml = sandbox.toolDetail('ApplyPatch', patch);
+assert.ok(pHtml.includes('class="diff"') && pHtml.includes('src/new.py') && pHtml.includes('old &lt;b&gt;'), 'ApplyPatch renders an escaped diff');
+assert.ok(!pHtml.includes('+++ b/'), 'diff file headers are dropped');
 assert.equal(vm.runInContext("toolLabel('mcp__agentloom__memory_save')", sandbox), 'memory_save · agentloom');
 const truncated = sandbox.parseInput({ _truncated: '{"a":1' });
 assert.equal(truncated._raw, '{"a":1', 'Truncated tool input falls back to raw text');
