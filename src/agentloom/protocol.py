@@ -94,6 +94,22 @@ def extract_approval_directives(content: str) -> list[tuple[str, str, str]]:
     return out
 
 
+def format_memories(memories: list[dict], header: str = "[共享长期记忆]") -> str:
+    """Prompt block: core memories (always valid) first, then the ones relevant to this message."""
+    if not memories:
+        return ""
+    core = [m for m in memories if m.get("tier") == "core"]
+    rel = [m for m in memories if m.get("tier") != "core"]
+    lines = [header]
+    if core:
+        lines.append("核心（始终有效）：")
+        lines += [f"- ({m.get('scope')}) {m.get('title')}: {m.get('content')}" for m in core]
+    if rel:
+        lines.append("与本条消息相关：" if core else "相关记忆：")
+        lines += [f"- ({m.get('scope')}) {m.get('title')}: {m.get('content')}" for m in rel]
+    return "\n".join(lines)
+
+
 def format_pending_approvals(items: list[dict]) -> str:
     """Prompt block listing approvals this agent may decide (thread has an active human grant)."""
     if not items:
@@ -139,9 +155,32 @@ def extract_memory_directives(content: str) -> list[dict]:
             body = (m.group(3) or "").strip()
             if not body:
                 continue
-            title = (m.group(2) or "").strip() or body.splitlines()[0][:60]
-            items.append({"scope": normalize_memory_scope(m.group(1)), "title": title[:120], "content": body[:20000]})
+            title, opts = parse_title_options(m.group(2) or "")
+            title = title or body.splitlines()[0][:60]
+            item = {"scope": normalize_memory_scope(m.group(1)), "title": title[:120], "content": body[:20000]}
+            if opts.get("supersedes"):
+                item["supersedes"] = opts["supersedes"][:64]
+            if opts.get("pin"):
+                item["pin"] = True
+            items.append(item)
     return items
+
+
+def parse_title_options(raw_title: str) -> tuple[str, dict]:
+    """``"标题 | supersedes=mem_x | pin"`` -> ("标题", {"supersedes": "mem_x", "pin": True})."""
+    parts = [p.strip() for p in (raw_title or "").split("|")]
+    title = parts[0] if parts else ""
+    opts: dict = {}
+    for p in parts[1:]:
+        if not p:
+            continue
+        k, sep, v = p.partition("=")
+        k = k.strip().lower()
+        if k in ("supersedes", "replace", "replaces"):
+            opts["supersedes"] = v.strip()
+        elif k in ("pin", "pinned", "core"):
+            opts["pin"] = (v.strip().lower() not in ("0", "false", "no")) if sep else True
+    return title, opts
 
 
 def replace_memory_directives(content: str, receipts: list[str]) -> str:

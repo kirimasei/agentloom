@@ -234,13 +234,18 @@ TOOLS = [
     },
     {
         "name": "agentloom_memory_save",
-        "description": "Save a durable fact/decision/preference to shared long-term memory so future sessions and other agents know it.",
+        "description": (
+            "Save a durable fact/decision/preference to shared long-term memory so future sessions and other agents "
+            "know it. Same title or near-identical content updates the existing memory instead of duplicating it."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "content": {"type": "string", "description": "The fact to remember"},
-                "title": {"type": "string", "description": "Short title"},
+                "title": {"type": "string", "description": "Short, stable title (reuse it to update the fact later)"},
                 "scope": {"type": "string", "description": "global | project:<name> | agent:<name>", "default": "global"},
+                "supersedes": {"type": "string", "description": "Optional memory id this replaces"},
+                "pin": {"type": "boolean", "description": "Core memory: injected into every task (use sparingly)"},
             },
             "required": ["content"],
         },
@@ -566,7 +571,14 @@ class AgentLoomMCPClient:
             return self.api_request(
                 "POST",
                 "/api/memories",
-                body={"content": content, "title": args.get("title") or "", "scope": args.get("scope") or "global"},
+                body={
+                    "content": content,
+                    "title": args.get("title") or "",
+                    "scope": args.get("scope") or "global",
+                    "dedupe": True,
+                    "supersedes": (args.get("supersedes") or "").strip(),
+                    "pinned": bool(args.get("pin")),
+                },
                 timeout=20,
             )
 

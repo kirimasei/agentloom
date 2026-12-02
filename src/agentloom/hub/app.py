@@ -27,6 +27,7 @@ from pydantic import BaseModel
 from agentloom import __version__
 from agentloom.hub.auth import AuthManager, Principal
 from agentloom.hub.config import HubConfig
+from agentloom.hub.memory import find_similar, plan_dedupe, select_for_injection
 from agentloom.hub.db import HubDatabase
 from agentloom.protocol import (
     build_mcp_config_snippet,
@@ -413,6 +414,16 @@ class MemoryCreateRequest(BaseModel):
     tags: list[str] = []
     pinned: bool = False
     thread_id: Optional[str] = None
+    #: update an existing memory with the same title / near-identical content instead of adding a duplicate
+    dedupe: bool = False
+    #: id of a memory (same scope) this one replaces
+    supersedes: str = ""
+
+
+class MemoryDedupeRequest(BaseModel):
+    threshold: float = 0.6
+    dry_run: bool = True
+    scopes: Optional[list[str]] = None
 
 
 class MemoryUpdateRequest(BaseModel):
@@ -421,6 +432,8 @@ class MemoryUpdateRequest(BaseModel):
     scope: Optional[str] = None
     tags: Optional[list[str]] = None
     pinned: Optional[bool] = None
+    #: "" restores a superseded memory
+    superseded_by: Optional[str] = None
 
 
 class HubState:
@@ -719,17 +732,92 @@ class HubState:
         )
         return current
 
-    async def memories_for(self, agent: str, thread_id: str, project: str = "") -> list[dict]:
+    async def memories_for(self, agent: str, thread_id: str, project: str = "", query: str = "") -> list[dict]:
+        """Layered injection: core (pinned) memories always, then the ones most relevant to ``query``."""
         if self.cfg.inject_memories <= 0:
             return []
         scopes = ["global", f"agent:{agent}", f"thread:{thread_id}"]
+        proj = ""
         if project:
-            scopes.append(f"project:{normalize_memory_scope('project:' + project)[8:]}")
-        rows = await self.db.run(self.db.list_memories_sync, scopes, "", self.cfg.inject_memories)
+            proj = normalize_memory_scope("project:" + project)[8:]
+            scopes.append(f"project:{proj}")
+        rows = await self.db.run(self.db.list_memories_sync, scopes, "", 1000)
+        picked = select_for_injection(
+            rows,
+            query,
+            thread_id=thread_id,
+            project=proj,
+            core_budget=self.cfg.inject_core_chars,
+            budget=self.cfg.inject_memory_chars,
+            max_items=self.cfg.inject_memories,
+        )
+        if picked:
+            await self.db.run(self.db.mark_memories_used_sync, [m["id"] for m in picked])
         return [
-            {"id": r["id"], "scope": r["scope"], "title": r["title"], "content": r["content"][:4000]}
-            for r in rows
+            {
+                "id": m["id"],
+                "scope": m["scope"],
+                "title": m["title"],
+                "content": m["content"],
+                "tier": m.get("tier", "relevant"),
+                "updated_at": m.get("updated_at", ""),
+            }
+            for m in picked
         ]
+
+    async def save_memory(
+        self,
+        scope: str,
+        title: str,
+        content: str,
+        created_by: str,
+        thread_id: Optional[str] = None,
+        supersedes: str = "",
+        pin: bool = False,
+        merge_similar: bool = True,
+        tags: Optional[list[str]] = None,
+    ) -> tuple[dict, str]:
+        """Write a memory without creating duplicates. Returns (memory, action):
+        ``updated`` (explicit supersedes or same title), ``merged`` (near-duplicate content) or ``inserted``."""
+        scope = normalize_memory_scope(scope or "global")
+        title = (title or content.splitlines()[0])[:120]
+        content = content[:50000]
+        target: Optional[dict] = None
+        action = "inserted"
+        if supersedes:
+            cand = await self.db.run(self.db.get_memory_sync, supersedes)
+            if cand and cand.get("scope") == scope and not cand.get("superseded_by"):
+                target, action = cand, "updated"
+        if target is None:
+            cand = await self.db.run(self.db.find_memory_by_title_sync, scope, title)
+            if cand:
+                target, action = cand, "updated"
+        if target is None and merge_similar:
+            same_scope = await self.db.run(self.db.list_memories_sync, [scope], "", 1000)
+            cand = find_similar(content, title, same_scope)
+            if cand:
+                target, action = cand, "merged"
+        if target is not None:
+            fields: dict = {"content": content}
+            if action == "updated":
+                fields["title"] = title
+            if pin:
+                fields["pinned"] = True
+            mem = await self.db.run(self.db.update_memory_sync, target["id"], fields, created_by)
+        else:
+            rec = {
+                "id": f"mem_{int(time.time())}_{secrets.token_hex(4)}",
+                "scope": scope,
+                "title": title,
+                "content": content,
+                "tags": tags or [],
+                "created_by": created_by,
+                "thread_id": thread_id,
+                "pinned": bool(pin),
+            }
+            mem = await self.db.run(self.db.insert_memory_sync, rec)
+        await self.send_to_humans({"type": "memory_updated", "memory": mem})
+        return mem, action
 
     # ── persistence ───────────────────────────────────────────────────
     async def save_thread(self, thread: Thread) -> None:
@@ -885,7 +973,9 @@ class HubState:
             if not (ws and self.is_agent_online(mentioned)):
                 continue
             settings = self.effective_settings(thread.id, mentioned)
-            memories = await self.memories_for(mentioned, thread.id, settings.get("project", ""))
+            memories = await self.memories_for(
+                mentioned, thread.id, settings.get("project", ""), query=f"{thread.topic}\n{content}"
+            )
             pending_approvals = await self.pending_approvals_for_agent(mentioned, thread.id)
             run_id = f"run_{int(time.time())}_{secrets.token_hex(4)}"
             try:
@@ -1844,10 +1934,13 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         scope: Optional[str] = None,
         q: str = "",
         limit: int = 200,
+        include_superseded: bool = False,
         principal: Principal = Depends(require_operator),
     ):
         scopes = [normalize_memory_scope(s) for s in scope.split(",")] if scope else None
-        rows = await state.db.run(state.db.list_memories_sync, scopes, q, max(1, min(limit, 1000)))
+        rows = await state.db.run(
+            state.db.list_memories_sync, scopes, q, max(1, min(limit, 1000)), include_superseded
+        )
         return {"memories": [m for m in rows if state.can_view_memory(principal, m)], "fts": state.db.fts_enabled}
 
     @app.post("/api/memories")
@@ -1867,9 +1960,31 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         }
         if not state.can_view_memory(principal, rec):
             raise HTTPException(status_code=403, detail="Scope outside token ACL")
+        if req.dedupe or req.supersedes:
+            mem, action = await state.save_memory(
+                rec["scope"], rec["title"], rec["content"], principal.name, req.thread_id,
+                supersedes=req.supersedes, pin=req.pinned, tags=rec["tags"], merge_similar=req.dedupe,
+            )
+            return {"ok": True, "memory": mem, "action": action}
         mem = await state.db.run(state.db.insert_memory_sync, rec)
         await state.send_to_humans({"type": "memory_updated", "memory": mem})
-        return {"ok": True, "memory": mem}
+        return {"ok": True, "memory": mem, "action": "inserted"}
+
+    @app.post("/api/memories/dedupe")
+    async def dedupe_memories(req: MemoryDedupeRequest, admin: Principal = Depends(require_admin)):
+        scopes = [normalize_memory_scope(x) for x in req.scopes] if req.scopes else None
+        rows = await state.db.run(state.db.list_memories_sync, scopes, "", 5000)
+        plan = plan_dedupe(rows, threshold=max(0.3, min(float(req.threshold or 0.6), 1.0)))
+        applied = 0
+        if not req.dry_run:
+            for group in plan:
+                keep_id = group["keep"]["id"]
+                for dup in group["supersede"]:
+                    mem = await state.db.run(state.db.update_memory_sync, dup["id"], {"superseded_by": keep_id}, admin.name)
+                    if mem:
+                        applied += 1
+                        await state.send_to_humans({"type": "memory_updated", "memory": mem})
+        return {"ok": True, "dry_run": req.dry_run, "groups": plan, "superseded": applied}
 
     @app.patch("/api/memories/{memory_id}")
     async def update_memory(memory_id: str, req: MemoryUpdateRequest, principal: Principal = Depends(require_operator)):
@@ -1879,7 +1994,7 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         fields = {k: v for k, v in req.model_dump().items() if v is not None}
         if "scope" in fields:
             fields["scope"] = normalize_memory_scope(fields["scope"])
-        mem = await state.db.run(state.db.update_memory_sync, memory_id, fields)
+        mem = await state.db.run(state.db.update_memory_sync, memory_id, fields, principal.name)
         await state.send_to_humans({"type": "memory_updated", "memory": mem})
         return {"ok": True, "memory": mem}
 
@@ -2306,34 +2421,21 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
             if not content:
                 await _ack(ok=False, error="内容为空")
                 return
-            tid = msg.get("thread_id")
-            scope = normalize_memory_scope(str(msg.get("scope") or "global"))
-            title = str(msg.get("title") or content.splitlines()[0])[:120]
             try:
-                existing = await state.db.run(state.db.find_memory_by_title_sync, scope, title)
-                if existing:
-                    # same scope + title: the newer statement replaces the older one (no duplicates)
-                    mem = await state.db.run(state.db.update_memory_sync, existing["id"], {"content": content[:50000]})
-                    updated = True
-                else:
-                    rec = {
-                        "id": f"mem_{int(time.time())}_{secrets.token_hex(4)}",
-                        "scope": scope,
-                        "title": title,
-                        "content": content[:50000],
-                        "tags": [],
-                        "created_by": agent_name,
-                        "thread_id": tid,
-                        "pinned": False,
-                    }
-                    mem = await state.db.run(state.db.insert_memory_sync, rec)
-                    updated = False
+                mem, action = await state.save_memory(
+                    str(msg.get("scope") or "global"),
+                    str(msg.get("title") or ""),
+                    content,
+                    created_by=agent_name,
+                    thread_id=msg.get("thread_id"),
+                    supersedes=str(msg.get("supersedes") or ""),
+                    pin=bool(msg.get("pin")),
+                )
             except Exception as exc:
                 log.exception("memory_save failed")
                 await _ack(ok=False, error=f"保存失败：{exc}")
                 return
-            await state.send_to_humans({"type": "memory_updated", "memory": mem})
-            await _ack(ok=True, memory_id=(mem or {}).get("id"), updated=updated)
+            await _ack(ok=True, memory_id=(mem or {}).get("id"), updated=action != "inserted", action=action)
             return
 
         if msg_type == "agent_usage":

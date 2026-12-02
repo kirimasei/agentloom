@@ -142,6 +142,16 @@ class HubDatabase:
             if "kind" not in tok_cols:
                 # '' = legacy (operators are treated as humans, workers as agents); 'human' | 'agent'
                 conn.execute("ALTER TABLE tokens ADD COLUMN kind TEXT NOT NULL DEFAULT ''")
+            mem_cols = {row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()}
+            for col, ddl in (
+                ("revision", "INTEGER NOT NULL DEFAULT 1"),
+                ("superseded_by", "TEXT NOT NULL DEFAULT ''"),
+                ("history", "TEXT NOT NULL DEFAULT '[]'"),
+                ("use_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_used_at", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col not in mem_cols:
+                    conn.execute(f"ALTER TABLE memories ADD COLUMN {col} {ddl}")
             apr_cols = {row[1] for row in conn.execute("PRAGMA table_info(approvals)").fetchall()}
             if "decider_kind" not in apr_cols:
                 conn.execute("ALTER TABLE approvals ADD COLUMN decider_kind TEXT NOT NULL DEFAULT ''")
@@ -763,6 +773,11 @@ class HubDatabase:
             "pinned": bool(r["pinned"]),
             "created_at": r["created_at"],
             "updated_at": r["updated_at"],
+            "revision": int(r["revision"]) if "revision" in r.keys() else 1,
+            "superseded_by": (r["superseded_by"] if "superseded_by" in r.keys() else "") or "",
+            "history": _loads(r["history"], []) if "history" in r.keys() else [],
+            "use_count": int(r["use_count"]) if "use_count" in r.keys() else 0,
+            "last_used_at": (r["last_used_at"] if "last_used_at" in r.keys() else "") or "",
         }
 
     def _fts_sync(self, conn: sqlite3.Connection, mem_id: str, title: str, content: str, delete_only: bool = False) -> None:
@@ -791,16 +806,28 @@ class HubDatabase:
         finally:
             conn.close()
 
-    def update_memory_sync(self, mem_id: str, fields: dict) -> Optional[dict]:
-        allowed = {k: v for k, v in fields.items() if k in ("scope", "title", "content", "tags", "pinned")}
+    def update_memory_sync(self, mem_id: str, fields: dict, updated_by: str = "") -> Optional[dict]:
+        """Update fields; a changed title/content bumps ``revision`` and keeps the old version in ``history``."""
+        allowed = {
+            k: v for k, v in fields.items() if k in ("scope", "title", "content", "tags", "pinned", "superseded_by")
+        }
         conn = self._connect()
         try:
+            prev = conn.execute("SELECT * FROM memories WHERE id=?", (mem_id,)).fetchone()
+            if prev is not None and (
+                ("content" in allowed and allowed["content"] != prev["content"])
+                or ("title" in allowed and allowed["title"] != prev["title"])
+            ):
+                hist = _loads(prev["history"], []) if "history" in prev.keys() else []
+                hist.insert(0, {"title": prev["title"], "content": prev["content"][:4000], "updated_at": prev["updated_at"], "by": updated_by})
+                allowed["history"] = hist[:10]
+                allowed["revision"] = (int(prev["revision"]) if "revision" in prev.keys() else 1) + 1
             if allowed:
                 sets = []
                 vals: list[Any] = []
                 for k, v in allowed.items():
                     sets.append(f"{k}=?")
-                    if k == "tags":
+                    if k in ("tags", "history"):
                         vals.append(json.dumps(v or [], ensure_ascii=False))
                     elif k == "pinned":
                         vals.append(1 if v else 0)
@@ -819,12 +846,25 @@ class HubDatabase:
         finally:
             conn.close()
 
+    def mark_memories_used_sync(self, ids: list[str]) -> None:
+        if not ids:
+            return
+        conn = self._connect()
+        try:
+            conn.executemany(
+                "UPDATE memories SET use_count=use_count+1, last_used_at=? WHERE id=?", [(_now(), i) for i in ids]
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
     def find_memory_by_title_sync(self, scope: str, title: str) -> Optional[dict]:
         """Latest memory with exactly this scope + title (used to update instead of duplicating)."""
         conn = self._connect()
         try:
             r = conn.execute(
-                "SELECT * FROM memories WHERE scope=? AND title=? ORDER BY updated_at DESC LIMIT 1", (scope, title)
+                "SELECT * FROM memories WHERE scope=? AND title=? AND superseded_by='' ORDER BY updated_at DESC LIMIT 1",
+                (scope, title),
             ).fetchone()
             return self._row_to_memory(r) if r else None
         finally:
@@ -853,11 +893,12 @@ class HubDatabase:
         scopes: Optional[list[str]] = None,
         query: str = "",
         limit: int = 100,
+        include_superseded: bool = False,
     ) -> list[dict]:
         conn = self._connect()
         try:
             params: list[Any] = []
-            clauses: list[str] = []
+            clauses: list[str] = [] if include_superseded else ["m.superseded_by=''"]
             if scopes:
                 clauses.append("m.scope IN (" + ",".join("?" for _ in scopes) + ")")
                 params.extend(scopes)

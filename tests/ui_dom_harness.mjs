@@ -54,8 +54,12 @@ function route(url, opts = {}) {
   if (p === `/api/threads/${TID}/settings` && m === 'PUT') return { ok: true, settings: JSON.parse(opts.body).settings };
   if (p === `/api/threads/${TID}/interrupt`) return { ok: true, agents: ['cc'] };
   if (p === '/api/artifacts') return { artifacts: [{ id: 'art_1_abcdef12', filename: '<i>a</i>.txt', size_bytes: 2048, uploader: 'me', created_at: new Date().toISOString(), content_type: 'text/plain' }] };
-  if (p === '/api/memories' && m === 'GET') return { memories: [{ id: 'mem_1', scope: 'global', title: 'tz', content: 'UTC+8 <b>', created_by: 'me', updated_at: new Date().toISOString() }] };
-  if (p === '/api/memories' && m === 'POST') return { ok: true, memory: {} };
+  if (p === '/api/memories' && m === 'GET') return { memories: [{ id: 'mem_1', scope: 'global', title: 'tz', content: 'UTC+8 <b>', created_by: 'me', updated_at: new Date().toISOString(),
+    pinned: true, revision: 2, use_count: 3, history: [{ title: 'tz', content: 'UTC+9', updated_at: new Date().toISOString(), by: 'cc' }] },
+    ...(u.searchParams.get('include_superseded') ? [{ id: 'mem_2', scope: 'global', title: 'old', content: 'x', created_by: 'me', updated_at: new Date().toISOString(), superseded_by: 'mem_1', revision: 1, history: [] }] : [])] };
+  if (p === '/api/memories' && m === 'POST') return { ok: true, memory: {}, action: 'merged' };
+  if (p === '/api/memories/dedupe') return JSON.parse(opts.body).dry_run ? { ok: true, groups: [{ scope: 'global', keep: { id: 'mem_1', title: 'tz' }, supersede: [{ id: 'mem_3', title: 'tz' }] }], superseded: 0 } : { ok: true, groups: [], superseded: 1 };
+  if (p.startsWith('/api/memories/') && m === 'PATCH') return { ok: true, memory: {} };
   if (p === '/api/search') return { results: [{ thread_id: TID, topic: 'x', sender: 'cc', content: 'found <it>', timestamp: new Date().toISOString() }] };
   if (p === '/api/uploads' && m === 'POST') return { upload_id: 'up_1', received: 0, chunk_size: 4 };
   if (p.startsWith('/api/uploads/up_1') && m === 'PUT') return { received: Number(u.searchParams.get('offset')) + 4 > 10 ? 10 : Number(u.searchParams.get('offset')) + 4 };
@@ -258,8 +262,18 @@ $('fillist').querySelector('[data-pv]').click(); await tick(60);
 check($('pvd').open, 'preview dialog opened');
 $('mem').click(); await tick(60);
 check($('memd').open && $('mlist').textContent.includes('UTC+8'), 'memory dialog lists memories');
+check($('mlist').textContent.includes('📌 核心') && $('mlist').textContent.includes('v2') && $('mlist').querySelector('details.mh'), 'core badge, revision and history shown');
+$('mlist').querySelector('[data-mpin]').click(); await tick(60);
+check(JSON.parse(bodies['PATCH /api/memories/mem_1'] || '{}').pinned === false, 'toggle core via PATCH pinned');
+$('mall').checked = true; $('mall').dispatchEvent(new w.Event('change')); await tick(60);
+check($('mlist').querySelector('[data-mrestore="mem_2"]'), 'superseded memory listed with restore');
+$('mlist').querySelector('[data-mrestore="mem_2"]').click(); await tick(60);
+check(JSON.parse(bodies['PATCH /api/memories/mem_2'] || '{}').superseded_by === '', 'restore clears superseded_by');
+check(!$('mdedupe').hidden, 'dedupe button for admins');
+$('mdedupe').click(); await tick(80);
+check(JSON.parse(bodies['POST /api/memories/dedupe'] || '{}').dry_run === false, 'dedupe dry-run then apply');
 $('mcontent').value = 'new fact'; $('madd').click(); await tick(60);
-check(calls.some(c => c === 'POST /api/memories'), 'memory saved');
+check(calls.some(c => c === 'POST /api/memories') && JSON.parse(bodies['POST /api/memories'] || '{}').dedupe === true, 'memory saved with dedupe');
 $('srch').click(); $('srq').value = 'found'; $('srq').dispatchEvent(new w.Event('input')); await tick(400);
 check($('srlist').querySelector('[data-goto]'), 'search results listed');
 

@@ -36,6 +36,7 @@ from agentloom.protocol import (
     extract_artifact_upload_directives,
     extract_memory_directives,
     extract_mentions,
+    format_memories,
     format_pending_approvals,
     replace_memory_directives,
     sanitize_artifact_filename,
@@ -722,8 +723,10 @@ class WorkerRunner:
             finally:
                 self._memory_acks.pop(req_id, None)
             if ack and ack.get("ok"):
-                verb = "已更新" if ack.get("updated") else "已记住"
-                receipts.append(f"🧠 {verb}（{item['scope']}）：{item['title']}")
+                action = ack.get("action") or ("updated" if ack.get("updated") else "inserted")
+                verb = {"updated": "已更新", "merged": "已合并到相似记忆"}.get(action, "已记住")
+                ref = f"（#{ack.get('memory_id')}）" if action == "merged" and ack.get("memory_id") else ""
+                receipts.append(f"🧠 {verb}（{item['scope']}）：{item['title']}{ref}")
             else:
                 why = (ack or {}).get("error") or ("Hub 未确认" if sent else "连接已断开")
                 receipts.append(f"⚠️ 记忆未保存（{item['scope']}）：{item['title']} — {why}")
@@ -766,12 +769,9 @@ class WorkerRunner:
             lines.append(line)
         history_block = "\n".join(reversed(lines)) if lines else "(no prior messages)"
 
-        memory_block = ""
-        memories = msg.get("memories") or []
-        if memories:
-            memory_block = "\n[Shared Long-term Memory]\n" + "\n".join(
-                f"- ({m.get('scope')}) {m.get('title')}: {str(m.get('content') or '')[:1000]}" for m in memories[:40]
-            ) + "\n"
+        memory_block = format_memories(msg.get("memories") or [])
+        if memory_block:
+            memory_block = "\n" + memory_block + "\n"
 
         approvals_block = format_pending_approvals(msg.get("pending_approvals") or [])
         if approvals_block:

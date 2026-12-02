@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import logging
 import os
@@ -22,7 +21,7 @@ import time
 import uuid
 from typing import Optional
 
-from agentloom.protocol import format_pending_approvals
+from agentloom.protocol import format_memories, format_pending_approvals
 from agentloom.worker.adapters import BaseAdapter, RunContext, RunResult, UnsolicitedHandler
 from agentloom.worker.claude.policy import ToolPolicy
 from agentloom.worker.claude.session import (
@@ -349,6 +348,7 @@ class ClaudeCodeAdapter(BaseAdapter):
         st.update({"session_id": sess.session_id or spec.new_session_id or resume_id, "cwd": eff["cwd"], "updated": time.time()})
         if fresh:
             st.pop("memory_digest", None)
+            st.pop("memory_seen", None)
         self._save_state()
         self.sessions[thread_id] = sess
         return sess, fresh
@@ -503,19 +503,17 @@ class ClaudeCodeAdapter(BaseAdapter):
             if lines:
                 parts.append(title + "\n" + "\n\n".join(reversed(lines)))
         if ctx.memories:
-            digest = hashlib.sha256(json.dumps(ctx.memories, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
-            if fresh or st.get("memory_digest") != digest:
-                mem_lines = []
-                budget = MEMORY_CHAR_BUDGET
-                for mem in ctx.memories:
-                    line = f"- ({mem.get('scope')}) {mem.get('title')}: {str(mem.get('content') or '')[:1500]}"
-                    if budget - len(line) < 0:
-                        break
-                    budget -= len(line)
-                    mem_lines.append(line)
-                if mem_lines:
-                    parts.append("[共享长期记忆]\n" + "\n".join(mem_lines))
-                st["memory_digest"] = digest
+            # The session keeps context: only inject memories it has not seen (or that changed since).
+            seen = {} if fresh else dict(st.get("memory_seen") or {})
+            fresh_items = [m for m in ctx.memories if seen.get(m.get("id")) != m.get("updated_at")]
+            block = format_memories(fresh_items[: 60])
+            if len(block) > MEMORY_CHAR_BUDGET:
+                block = block[:MEMORY_CHAR_BUDGET] + "…"
+            if block:
+                parts.append(block)
+            for m in fresh_items:
+                seen[m.get("id")] = m.get("updated_at")
+            st["memory_seen"] = dict(list(seen.items())[-500:])
         if ctx.attachments:
             parts.append(
                 "[已下载的附件]\n"
@@ -649,6 +647,7 @@ class ClaudeCodeAdapter(BaseAdapter):
         st = self.state.setdefault(thread_id, {})
         st.pop("session_id", None)
         st.pop("memory_digest", None)
+        st.pop("memory_seen", None)
         self._save_state()
 
     async def close(self) -> None:

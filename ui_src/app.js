@@ -381,11 +381,21 @@ async function preview(id){const r0=await jfetch('/api/artifacts/'+encodeURIComp
  const txt=new TextDecoder().decode(buf);box.innerHTML=(/\.md$/i.test(meta.filename)?`<div class="md">${formatContent(txt)}</div>`:`<pre>${esc(txt)}</pre>`)+(meta.size_bytes>524288?'<p class="hint">仅显示前 512 KB。</p>':'')}
 async function dl(id,name){toast('开始下载 '+(name||id));const r=await api(`/api/artifacts/${encodeURIComponent(id)}/download`).catch(()=>null);if(!r||!r.ok)return toast('下载失败');const u=URL.createObjectURL(await r.blob()),a=document.createElement('a');a.href=u;a.download=name||id;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),8000)}
 function openMem(){$('memd').showModal();loadMems()}
-async function loadMems(){const q=$('mq').value.trim();const r=await jfetch('/api/memories'+(q?'?q='+encodeURIComponent(q):''));memCache=(r.data&&r.data.memories)||[];
- $('mlist').innerHTML=memCache.map(m=>`<div class="li"><div class="lx"><b><span class="badge">${esc(m.scope)}</span>${esc(m.title)}</b><p>${esc(m.content)}</p><small>${esc(m.created_by)} · ${ago(m.updated_at)}</small></div><button type="button" class="btn sm" data-me="${esc(m.id)}">编辑</button><button type="button" class="btn sm no" data-md="${esc(m.id)}">删除</button></div>`).join('')||`<p class="hint">${q?'没有匹配的记忆':'还没有记忆'}</p>`}
-async function saveMem(){const body={scope:$('mscope').value.trim()||'global',title:$('mtitle').value.trim(),content:$('mcontent').value.trim()};if(!body.content)return toast('请填写内容');
- const r=editingMem?await jfetch('/api/memories/'+encodeURIComponent(editingMem),{method:'PATCH',headers:jh,body:JSON.stringify(body)}):await jfetch('/api/memories',{method:'POST',headers:jh,body:JSON.stringify(body)});
- if(!r.ok)return toast('保存失败：'+errOf(r));editingMem=null;$('medit').textContent='';$('madd').textContent='添加';$('mtitle').value='';$('mcontent').value='';loadMems()}
+async function loadMems(){const q=$('mq').value.trim(),all=$('mall').checked;const qs=[q?'q='+encodeURIComponent(q):'',all?'include_superseded=true':''].filter(Boolean).join('&');
+ const r=await jfetch('/api/memories'+(qs?'?'+qs:''));memCache=(r.data&&r.data.memories)||[];$('mdedupe').hidden=!canControl();
+ $('mlist').innerHTML=memCache.map(m=>{const hist=(m.history||[]);const old=!!m.superseded_by;
+  return`<div class="li${old?' off':''}"><div class="lx"><b>${m.pinned?'<span class="badge">📌 核心</span>':''}<span class="badge">${esc(m.scope)}</span>${esc(m.title)}${m.revision>1?` <small>v${m.revision}</small>`:''}${old?' <small>（已失效，被 '+esc(m.superseded_by)+' 取代）</small>':''}</b><p>${esc(m.content)}</p>
+  <small>${esc(m.created_by)} · ${ago(m.updated_at)}${m.use_count?` · 已注入 ${m.use_count} 次`:''}</small>${hist.length?`<details class="mh"><summary>历史版本（${hist.length}）</summary>${hist.map(h=>`<div class="note"><b>${esc(h.title||'')}</b> · ${ago(h.updated_at)}${h.by?' · '+esc(h.by):''}<br>${esc(h.content||'')}</div>`).join('')}</details>`:''}</div>
+  ${old?`<button type="button" class="btn sm" data-mrestore="${esc(m.id)}">恢复</button>`:`<button type="button" class="btn sm" data-mpin="${esc(m.id)}" data-v="${m.pinned?'0':'1'}">${m.pinned?'取消核心':'设为核心'}</button><button type="button" class="btn sm" data-me="${esc(m.id)}">编辑</button>`}<button type="button" class="btn sm no" data-md="${esc(m.id)}">删除</button></div>`}).join('')||`<p class="hint">${q?'没有匹配的记忆':'还没有记忆'}</p>`}
+async function memPatch(id,body,msg){const r=await jfetch('/api/memories/'+encodeURIComponent(id),{method:'PATCH',headers:jh,body:JSON.stringify(body)});toast(r.ok?msg:'操作失败：'+errOf(r));loadMems()}
+async function dedupeMems(){const r=await jfetch('/api/memories/dedupe',{method:'POST',headers:jh,body:JSON.stringify({dry_run:true})});if(!r.ok)return toast('无法检查：'+errOf(r));
+ const g=r.data.groups||[];if(!g.length)return toast('没有发现重复的记忆');
+ const lines=g.slice(0,8).map(x=>`· [${x.scope}] 保留「${x.keep.title}」，合并 ${x.supersede.length} 条`).join('\n');
+ if(!confirm(`发现 ${g.length} 组重复：\n${lines}${g.length>8?'\n…':''}\n\n被合并的记忆会标记为“已失效”（可在“显示已失效”里恢复），确定执行？`))return;
+ const r2=await jfetch('/api/memories/dedupe',{method:'POST',headers:jh,body:JSON.stringify({dry_run:false})});toast(r2.ok?`已合并 ${r2.data.superseded} 条重复记忆`:'清理失败');loadMems()}
+async function saveMem(){const body={scope:$('mscope').value.trim()||'global',title:$('mtitle').value.trim(),content:$('mcontent').value.trim(),pinned:$('mpin').checked};if(!body.content)return toast('请填写内容');
+ const r=editingMem?await jfetch('/api/memories/'+encodeURIComponent(editingMem),{method:'PATCH',headers:jh,body:JSON.stringify(body)}):await jfetch('/api/memories',{method:'POST',headers:jh,body:JSON.stringify({...body,dedupe:true})});
+ if(!r.ok)return toast('保存失败：'+errOf(r));if(!editingMem&&r.data.action&&r.data.action!=='inserted')toast(r.data.action==='merged'?'内容与已有记忆相似，已合并更新':'同名记忆已更新');$('mpin').checked=false;editingMem=null;$('medit').textContent='';$('madd').textContent='添加';$('mtitle').value='';$('mcontent').value='';loadMems()}
 function openSearch(){$('srd').showModal();$('srq').focus()}
 async function runSearch(){const q=$('srq').value.trim();if(q.length<2){$('srlist').innerHTML='';return}const r=await jfetch('/api/search?q='+encodeURIComponent(q));const l=(r.data&&r.data.results)||[];
  $('srlist').innerHTML=l.map(x=>`<div class="li"><div class="lx"><b>${esc(x.topic||x.thread_id)}</b><p>${esc(x.sender)}：${esc(x.content)}</p><small>${ago(x.timestamp)}</small></div><button type="button" class="btn sm" data-goto="${esc(x.thread_id)}">打开</button></div>`).join('')||'<p class="hint">没有找到</p>'}
@@ -451,7 +461,9 @@ function boot(){
   else if(el=x('[data-goto]')){[$('srd'),$('fild')].forEach(d=>d.open&&d.close());select(el.dataset.goto)}
   else if(el=x('[data-grp]')){const g=el.dataset.grp;collapsedGroups.has(g)?collapsedGroups.delete(g):collapsedGroups.add(g);localStorage.setItem('agentloom_groups',JSON.stringify([...collapsedGroups]));renderSide()}
   else if(el=x('[data-reset]')){const n=el.dataset.reset;if(confirm(`清空 ${n} 在这个对话里的上下文，下一条消息开启新会话？`))jfetch(`/api/threads/${encodeURIComponent(cur)}/reset_session`,{method:'POST',headers:jh,body:JSON.stringify({agent:n})}).then(r=>toast(r.ok?'已开启新会话':'失败：'+errOf(r)))}
-  else if(el=x('[data-me]')){const m=memCache.find(y=>y.id===el.dataset.me);if(m){editingMem=m.id;$('mscope').value=m.scope;$('mtitle').value=m.title;$('mcontent').value=m.content;$('madd').textContent='保存修改';$('medit').textContent='正在编辑：'+m.title;$('mcontent').focus()}}
+  else if(el=x('[data-me]')){const m=memCache.find(y=>y.id===el.dataset.me);if(m){editingMem=m.id;$('mscope').value=m.scope;$('mtitle').value=m.title;$('mcontent').value=m.content;$('madd').textContent='保存修改';$('mpin').checked=!!m.pinned;$('medit').textContent='正在编辑：'+m.title;$('mcontent').focus()}}
+  else if(el=x('[data-mpin]'))memPatch(el.dataset.mpin,{pinned:el.dataset.v==='1'},el.dataset.v==='1'?'已设为核心记忆':'已取消核心');
+  else if(el=x('[data-mrestore]'))memPatch(el.dataset.mrestore,{superseded_by:''},'已恢复');
   else if(el=x('[data-md]')){if(confirm('删除这条记忆？'))jfetch('/api/memories/'+encodeURIComponent(el.dataset.md),{method:'DELETE'}).then(()=>loadMems())}
   else if(el=x('[data-wsp]'))wsList(el.dataset.wsp);
   else if(el=x('[data-wsf]'))wsOpen(el.dataset.wsf);
@@ -473,7 +485,7 @@ function boot(){
  $('setb').onclick=openSettings;$('setsave').onclick=saveSettings;$('setx').onclick=()=>$('setd').close();
  $('filb').onclick=openFiles;$('filx').onclick=()=>$('fild').close();$('filq').oninput=loadFiles;$('filup').onclick=()=>{$('file').dataset.thread='1';$('file').click()};
  $('pvx').onclick=()=>{$('pvd').close();$('pv').innerHTML=''};$('pvdl').onclick=()=>pvArt&&dl(pvArt.id,pvArt.filename);
- $('mem').onclick=openMem;$('memx').onclick=()=>$('memd').close();$('madd').onclick=saveMem;let mqT=null;$('mq').oninput=()=>{clearTimeout(mqT);mqT=setTimeout(loadMems,250)};
+ $('mem').onclick=openMem;$('memx').onclick=()=>$('memd').close();$('madd').onclick=saveMem;$('mall').onchange=loadMems;$('mdedupe').onclick=dedupeMems;let mqT=null;$('mq').oninput=()=>{clearTimeout(mqT);mqT=setTimeout(loadMems,250)};
  $('srch').onclick=openSearch;$('srx').onclick=()=>$('srd').close();$('srq').oninput=()=>{clearTimeout(srT);srT=setTimeout(runSearch,300)};
  $('tk').onclick=()=>{$('iss').innerHTML='';$('tkd').showModal();loadTk()};$('tkx').onclick=()=>$('tkd').close();$('mk').onclick=mkTk;
  $('ags').onclick=saveAgentLabel;$('agx').onclick=()=>$('agd').close();$('agsel').onchange=()=>openAgentLabel($('agsel').value);$('nodes').onclick=()=>openAgentLabel();

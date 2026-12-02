@@ -45,8 +45,12 @@ class HubConfig:
     max_message_chars: int = 2_000_000
     #: messages per thread kept in memory (older ones are read from SQLite on demand)
     memory_tail: int = 300
-    #: shared memories injected into each task
+    #: shared memories injected into each task (max items)
     inject_memories: int = 40
+    #: character budget for core (pinned) memories, injected every time
+    inject_core_chars: int = 1500
+    #: character budget for relevance-ranked memories
+    inject_memory_chars: int = 6000
     #: upper bound for /api/send wait_for_reply (seconds)
     send_wait_max: int = 3600
 
@@ -93,6 +97,8 @@ class HubConfig:
             max_message_chars=_int_env("AGENTLOOM_MAX_MESSAGE_CHARS", d.max_message_chars),
             memory_tail=_int_env("AGENTLOOM_MEMORY_TAIL", d.memory_tail),
             inject_memories=_int_env("AGENTLOOM_INJECT_MEMORIES", d.inject_memories),
+            inject_core_chars=_int_env("AGENTLOOM_INJECT_CORE_CHARS", d.inject_core_chars),
+            inject_memory_chars=_int_env("AGENTLOOM_INJECT_MEMORY_CHARS", d.inject_memory_chars),
             send_wait_max=_int_env("AGENTLOOM_SEND_WAIT_MAX", d.send_wait_max),
         )
 

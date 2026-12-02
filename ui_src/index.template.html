@@ -140,6 +140,7 @@ main{flex:1;display:flex;flex-direction:column;min-width:0;position:relative}
 #in:disabled{opacity:.55}
 #tools{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .pill{appearance:none;-webkit-appearance:none;border:1px solid transparent;background:none;border-radius:8px;padding:3px 8px;font-size:13px;color:var(--soft);max-width:260px}
+.li.off{opacity:.55}details.mh{margin-top:4px}details.mh .note{margin:4px 0 0 8px;white-space:pre-wrap}
 .slider{display:flex;align-items:center;gap:8px}.slider input[type=range]{flex:1;min-width:120px}.slider output{min-width:5em;font-size:13px;color:var(--soft)}
 details.audit{margin:4px 0 0;font-size:12px;color:var(--soft)}details.audit summary{cursor:pointer}details.audit ul{margin:4px 0 0 18px;padding:0}details.audit code{font-size:11px}
 .pill:hover{background:var(--hover);color:var(--ink)}
@@ -277,11 +278,11 @@ legend{padding:0 6px;font-weight:600}
 
 <dialog id="pvd" class="wide"><h2 id="pvh">预览</h2><div id="pv"></div><div class="row2"><button type="button" class="btn pri" id="pvdl">下载</button><button type="button" class="btn" id="pvx">关闭</button></div></dialog>
 
-<dialog id="memd" class="wide"><h2>共享记忆</h2><p class="hint">每个任务开始时，Agent 会自动读到相关记忆：global 对所有对话生效，project:名称 对该项目生效，agent:节点名 只给该节点。Agent 也会在回复里用 [[MEMORY: 范围 | 标题]] 自己记录。</p>
+<dialog id="memd" class="wide"><h2>共享记忆</h2><p class="hint">分层注入：📌 核心记忆每个任务都会带上；其余记忆按与当前消息的相关度挑选，在字数预算内注入（数量少时全部带上）。范围：global 对所有对话生效，project:名称 对该项目生效，agent:节点名 只给该节点，thread:对话ID 是该对话的情景摘要。同标题或内容相近的记忆会合并更新并保留历史版本，不会重复堆积。Agent 用 [[MEMORY: 范围 | 标题]] 记录，可加 | pin 设为核心，或 | supersedes=记忆ID 替换旧条目。</p>
 <div class="grid4"><label class="fld">范围<input id="mscope" value="global"></label><label class="fld">标题<input id="mtitle" maxlength="120"></label></div>
 <label class="fld" style="margin-top:8px">内容<textarea id="mcontent" rows="3"></textarea></label>
-<div class="row2"><button type="button" class="btn pri sm" id="madd">添加</button><span class="note" id="medit"></span></div>
-<input id="mq" type="search" class="inp" placeholder="搜索记忆"><div class="dlist" id="mlist"></div><button type="button" class="btn" id="memx">关闭</button></dialog>
+<div class="row2"><label class="note" style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="mpin">📌 核心记忆（每个任务都注入）</label><button type="button" class="btn pri sm" id="madd">添加</button><span class="note" id="medit"></span></div>
+<div class="row2"><input id="mq" type="search" class="inp" placeholder="搜索记忆" style="flex:1"><label class="note" style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="mall">显示已失效</label><button type="button" class="btn sm" id="mdedupe" hidden>清理重复</button></div><div class="dlist" id="mlist"></div><button type="button" class="btn" id="memx">关闭</button></dialog>
 
 <dialog id="srd" class="wide"><h2>搜索全部消息</h2><input id="srq" type="search" class="inp" placeholder="至少 2 个字" style="margin:8px 0"><div class="dlist" id="srlist"></div><button type="button" class="btn" id="srx">关闭</button></dialog>
 <div id="toasts"></div>

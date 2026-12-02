@@ -331,8 +331,24 @@ def _cmd_memory(args: argparse.Namespace) -> None:
     base_url = to_http_url(raw_url)
     token = _resolve_cli_token(args)
     if args.memory_action == "list":
-        qs = urllib.parse.urlencode({k: v for k, v in {"q": args.query, "scope": args.scope}.items() if v})
+        params = {"q": args.query, "scope": args.scope, "include_superseded": "true" if args.all else ""}
+        qs = urllib.parse.urlencode({k: v for k, v in params.items() if v})
         res = _http_json("GET", f"{base_url}/api/memories" + (f"?{qs}" if qs else ""), token)
+    elif args.memory_action == "dedupe":
+        res = _http_json(
+            "POST",
+            f"{base_url}/api/memories/dedupe",
+            token,
+            body={"dry_run": not args.apply, "threshold": args.threshold},
+        )
+        for g in res.get("groups") or []:
+            print(
+                f"# [{g['scope']}] keep {g['keep']['id']} 「{g['keep']['title']}」, supersede "
+                + ", ".join(d["id"] for d in g["supersede"]),
+                file=sys.stderr,
+            )
+        if not args.apply:
+            print("# dry run — re-run with --apply to mark the duplicates as superseded", file=sys.stderr)
     elif args.memory_action == "add":
         res = _http_json(
             "POST",
@@ -553,6 +569,7 @@ def build_parser() -> argparse.ArgumentParser:
     mem_ls = mem_sub.add_parser("list", help="List/search memories")
     mem_ls.add_argument("--query", "-q", default="", help="Full-text query")
     mem_ls.add_argument("--scope", default="", help="Comma-separated scopes (global, project:x, agent:y)")
+    mem_ls.add_argument("--all", action="store_true", help="Include superseded (merged) memories")
     _conn_opts(mem_ls)
     mem_ls.set_defaults(func=_cmd_memory)
     mem_add = mem_sub.add_parser("add", help="Add a memory")
@@ -561,6 +578,11 @@ def build_parser() -> argparse.ArgumentParser:
     mem_add.add_argument("--scope", default="global", help="global | project:<name> | agent:<name>")
     _conn_opts(mem_add)
     mem_add.set_defaults(func=_cmd_memory)
+    mem_dd = mem_sub.add_parser("dedupe", help="Find near-duplicate memories (admin); --apply marks them superseded")
+    mem_dd.add_argument("--apply", action="store_true", help="Apply (default is a dry run)")
+    mem_dd.add_argument("--threshold", type=float, default=0.6, help="Similarity threshold 0.3-1.0")
+    _conn_opts(mem_dd)
+    mem_dd.set_defaults(func=_cmd_memory)
     mem_rm = mem_sub.add_parser("delete", help="Delete a memory by id")
     mem_rm.add_argument("memory_id")
     _conn_opts(mem_rm)
