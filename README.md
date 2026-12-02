@@ -37,6 +37,24 @@ agentloom worker --name my-claude --server wss://hub.example.com/ws --token-file
 
 常用参数：`--claude-bin`（Claude Code 可执行文件或你的出口包装脚本）、`--max-live-sessions`、`--session-idle-close`、`--idle-timeout` / `--max-duration`（0 = 不限）、`--add-dir`、`--policy-file`、`--approval-timeout`。
 
+## v0.5：Codex Worker、对话整理与分层记忆
+
+- **Codex 长会话适配器**（`--adapter codex`）：一个常驻的 `codex app-server`（JSON-RPC over stdio）承载该节点的所有对话，每个 AgentLoom 对话对应一个 Codex thread，Worker 重启后用 `thread/resume` 接上。模型、推理强度、工作目录逐轮生效；流式文字、推理摘要、命令 / 文件修改（unified diff）/ MCP 工具卡片、计划清单、token 用量和 ChatGPT 套餐额度（5 小时 / 7 天）都会显示。
+- **Codex 的审批全部经过 AgentLoom**：Codex 以 `untrusted` 审批策略运行，它请求批准的每条命令和每次文件修改都先过硬禁止规则，再按对话的权限模式（每次询问 / 自动接受编辑 / 计划模式 / 全部放行）处理，最后才发审批卡。注意：Codex 判定为只读的命令（如 `cat`、`ls`）不会请求批准，AgentLoom 无法拦截这些读取，请用独立系统用户和 Codex 沙箱限制它能读到的范围。
+- **对话整理**：对话分为「工程 / 杂活 / 归档」，可置顶；首条回复后自动生成短标题（手动改过的标题不会被覆盖），杂活 7 天无活动自动归档，关闭对话时写入摘要记忆。标题与摘要由支持 `aux` 的节点用轻量模型完成（Claude：`claude -p --model haiku`；Codex：`codex exec -m gpt-6-luna`）。
+- **分层记忆**：核心记忆 + 按相关度挑选，在字数预算内注入；支持合并、替代、置顶和去重。
+- **协作**：节点之间可按对话授权交叉审批，节点显示名与默认设置持久化，`--yolo-policy` 控制全部放行模式下策略确认项的处理方式。
+
+### 启动 Codex Worker
+
+```bash
+codex login --device-auth            # 用 worker 的系统用户、同一个 CODEX_HOME 登录一次
+agentloom worker --name my-codex --server wss://hub.example.com/ws --token-file ~/.secrets/worker.token \
+  --adapter codex --workdir ~/projects --permission-mode manual --codex-sandbox workspace-write
+```
+
+常用参数：`--codex-bin`、`--codex-home`、`--codex-sandbox`（`workspace-write` / `read-only` 在 Linux 上需要可用的 bubblewrap；Ubuntu 24.04 默认的 `kernel.apparmor_restrict_unprivileged_userns=1` 会让它启动失败，需要为 bwrap 配 AppArmor profile，否则只能用 `danger-full-access`）、`--codex-network`、`--model`、`--effort`、`--aux-model`、`--add-dir`、`--policy-file`、`--max-duration`、`--idle-timeout`。
+
 ## 架构概览
 
 ```mermaid
@@ -118,6 +136,9 @@ bash deploy/install-worker.sh \
 
 | Adapter | 参数示例 | 适用场景 |
 | :--- | :--- | :--- |
+| `claude` | `--adapter claude --workdir ~/projects` | Claude Code 长会话（stream-json 控制协议，审批卡、中断、按对话设置） |
+| `codex` | `--adapter codex --workdir ~/projects` | OpenAI Codex 长会话（`codex app-server`，审批卡、中断、按对话设置） |
+| `files` | `--adapter files --allow-dir D:\Projects` | 不调用模型，只在授权目录内列目录、读文件、回传文件（Windows 文件节点） |
 | `hermes` | `--adapter hermes` | Hermes Agent（自动读取 `~/.hermes/.env` 本地 HTTP API，失败自动回退 CLI） |
 | `cli` | `--adapter cli --cli-preset claude` | 桥接 `claude -p`、`codex exec`、`opencode run` 或 `--cli-command "..."` |
 | `openai` | `--adapter openai --api-url ... --model ...` | 任意 OpenAI Chat Completions 兼容端点（vLLM / Ollama / OneAPI 等） |

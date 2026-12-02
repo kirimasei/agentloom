@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.5.0
+
+### Added
+- `--adapter codex`: OpenAI Codex sessions over one long-lived `codex app-server` (JSON-RPC over stdio, built
+  against codex-cli 0.173.0). One Codex thread per AgentLoom thread, resumed after worker restarts; model / effort /
+  cwd per turn; live text, reasoning summaries, command / file-change (unified diff) / MCP tool cards, plan updates;
+  token usage per reply and ChatGPT plan rate limits for the quota bar; interrupt, idle / max-duration limits; a clear
+  error when the node is not logged in. Codex runs with the `untrusted` approval policy and every approval it asks for
+  goes through AgentLoom's hard policy rules and the thread's permission mode before a human card.
+  New flags: `--codex-bin`, `--codex-sandbox`, `--codex-network`, `--codex-home`.
+- Thread categories (work / chore / archived), pinning, rule-based then LLM titles (manual titles win), per-thread
+  usage totals, auto-archive of idle chores (`AGENTLOOM_ARCHIVE_CHORE_DAYS`, default 7), summary memory on close.
+  Titles and summaries run on a node with the `aux` feature: `claude -p` (default `haiku`) or `codex exec`
+  (default `gpt-6-luna`); `--aux-model` overrides.
+- Layered memory injection (core + relevance within a budget), merge / supersede / pin, dedupe, history.
+- Agent cross-review grants per thread, persistent node label overrides, token kinds, `[[APPROVE]]` directives.
+- Node defaults (model / effort / permission mode) set by admins; Claude-Code-style selectors in the console.
+- Windows worker on v0.4: `files` adapter and `--file-commands` router, `--allow-dir` upload allowlist,
+  npm shim unwrapping, `deploy/windows` installer.
+- Console: work / chore / archived tabs with pin and context menu, session usage, quota bars, unified-diff
+  rendering for Codex file changes.
+
+### Changed
+- `--yolo-policy` defaults to `allow`: in yolo mode policy-forced confirmations are auto-approved and recorded in
+  the reply's audit trail; hard deny rules always apply.
+- `--aux-model` has no global default any more; each adapter picks its own light model.
+- Directory uploads stop zipping as soon as the archive passes the artifact size limit (or 50 000 files) and the
+  partial zip is removed.
+
+### Fixed
+- `--artifact-outbox-dir` is accepted again (deployed win-local launchers pass it).
+- Title / summary jobs no longer fail when the worker's default workdir does not exist yet.
+- The test suite runs on Windows (fake CLIs via npm-style shims, symlink and line-ending differences).
+
+### Upgrade notes
+- The hub database gets four new `threads` columns (`category`, `pinned`, `topic_source`, `usage`); the
+  migration only adds columns. Back up `data/` before upgrading anyway.
+
 ## 0.4.1
 
 ### Added
