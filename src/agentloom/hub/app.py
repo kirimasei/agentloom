@@ -6,6 +6,7 @@ import asyncio
 import base64
 import binascii
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -472,6 +473,16 @@ class MemoryPruneRequest(BaseModel):
     scopes: Optional[list[str]] = None
 
 
+class HookClaimRequest(BaseModel):
+    task_id: Optional[str] = None
+
+
+class HookCompleteRequest(BaseModel):
+    task_id: str
+    reply: Optional[str] = None
+    status: str = "done"
+
+
 class MemoryUpdateRequest(BaseModel):
     content: Optional[str] = None
     title: Optional[str] = None
@@ -509,6 +520,119 @@ class HubState:
         # Auxiliary one-shot LLM tasks (titles, summaries) run on an aux-capable node.
         self.aux_pending: dict[str, asyncio.Future] = {}
         self.title_requested: set[str] = set()
+        # Hook-driven external cloud agents (e.g. Muse): virtual online nodes backed by a persistent queue.
+        self.hook_agents_path = os.path.join(cfg.data_dir, "hook_agents.json")
+        self.hook_tasks_path = os.path.join(cfg.data_dir, "hook_tasks.json")
+        self.hook_agents: dict[str, dict] = {}
+        self.hook_tasks: list[dict] = []
+        self._load_hook_state()
+
+    def _load_hook_state(self) -> None:
+        try:
+            if os.path.isfile(self.hook_agents_path):
+                data = json.loads(open(self.hook_agents_path, "r", encoding="utf-8").read())
+                if isinstance(data, dict):
+                    for raw_name, raw_cfg in data.items():
+                        name = str(raw_name or "").strip()
+                        if not name or not isinstance(raw_cfg, dict):
+                            continue
+                        secret = str(raw_cfg.get("signal_secret") or "").strip()
+                        if len(secret) < 16:
+                            continue
+                        self.hook_agents[name] = {
+                            "signal_secret": secret,
+                            "region": str(raw_cfg.get("region") or f"{name} · Hook Agent"),
+                            "color": str(raw_cfg.get("color") or "#f59e0b"),
+                            "mono": str(raw_cfg.get("mono") or name[:2].upper())[:2].upper(),
+                            "capabilities": [str(x) for x in (raw_cfg.get("capabilities") or ["hook-queue"]) if x],
+                        }
+                        self.agents[name] = {
+                            "ws": None,
+                            "meta": {
+                                "backend": "hook-queue",
+                                "version": __version__,
+                                "region": self.hook_agents[name]["region"],
+                                "color": self.hook_agents[name]["color"],
+                                "mono": self.hook_agents[name]["mono"],
+                                "capabilities": self.hook_agents[name]["capabilities"],
+                            },
+                            "connected_at": _utcnow(),
+                            "last_seen": time.time(),
+                            "working": None,
+                            "stats": AgentStats(self.cfg.max_replies_per_hour),
+                            "usage": None,
+                        }
+        except Exception as exc:
+            log.warning(f"Failed loading hook_agents.json: {exc}")
+        try:
+            if os.path.isfile(self.hook_tasks_path):
+                rows = json.loads(open(self.hook_tasks_path, "r", encoding="utf-8").read())
+                if isinstance(rows, list):
+                    self.hook_tasks = [r for r in rows if isinstance(r, dict)][-200:]
+        except Exception as exc:
+            log.warning(f"Failed loading hook_tasks.json: {exc}")
+
+    def _save_hook_tasks(self) -> None:
+        try:
+            os.makedirs(self.cfg.data_dir, exist_ok=True)
+            tmp = self.hook_tasks_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.hook_tasks[-200:], f, ensure_ascii=False, indent=1, default=str)
+            os.replace(tmp, self.hook_tasks_path)
+        except OSError as exc:
+            log.warning(f"Failed saving hook_tasks.json: {exc}")
+
+    def enqueue_hook_task(
+        self,
+        agent_name: str,
+        thread: Thread,
+        sender: str,
+        content: str,
+        recent_messages: list[dict],
+        artifacts: list[dict],
+    ) -> dict:
+        task = {
+            "task_id": f"htask_{int(time.time())}_{secrets.token_hex(4)}",
+            "agent": agent_name,
+            "thread_id": thread.id,
+            "topic": thread.topic,
+            "sender": sender,
+            "content": content,
+            "recent_messages": recent_messages[-10:],
+            "artifacts": artifacts,
+            "status": "pending",
+            "created_at": _utcnow(),
+            "claimed_at": None,
+            "completed_at": None,
+        }
+        self.hook_tasks.append(task)
+        self._save_hook_tasks()
+        return task
+
+    def pending_hook_ids(self, agent_name: str) -> list[str]:
+        return [t["task_id"] for t in self.hook_tasks if t.get("agent") == agent_name and t.get("status") == "pending"]
+
+    def claim_hook_task(self, agent_name: str, task_id: Optional[str] = None) -> Optional[dict]:
+        for t in self.hook_tasks:
+            if t.get("agent") != agent_name or t.get("status") != "pending":
+                continue
+            if task_id and t.get("task_id") != task_id:
+                continue
+            t["status"] = "claimed"
+            t["claimed_at"] = _utcnow()
+            self._save_hook_tasks()
+            return dict(t)
+        return None
+
+    def complete_hook_task(self, agent_name: str, task_id: str, status: str = "done") -> Optional[dict]:
+        norm = "failed" if str(status or "").lower() in ("failed", "error") else "done"
+        for t in self.hook_tasks:
+            if t.get("agent") == agent_name and t.get("task_id") == task_id:
+                t["status"] = norm
+                t["completed_at"] = _utcnow()
+                self._save_hook_tasks()
+                return dict(t)
+        return None
 
     async def archive_idle_chores(self, now: Optional[datetime] = None) -> int:
         """Move 杂活 threads idle for ``archive_chore_days`` to 归档 (pinned ones stay)."""
@@ -754,6 +878,8 @@ class HubState:
         return None
 
     def is_agent_online(self, name: str) -> bool:
+        if name in self.hook_agents:
+            return True
         info = self.agents.get(name)
         if not info:
             return False
@@ -1111,6 +1237,34 @@ class HubState:
         thread_artifacts = await self.db.run(self.db.list_artifacts_sync, thread.id, 50)
         for mentioned in mentions:
             if mentioned == sender:
+                continue
+            if mentioned in self.hook_agents:
+                task = self.enqueue_hook_task(mentioned, thread, sender, content, recent_msgs, thread_artifacts)
+                if mentioned in self.agents:
+                    self.agents[mentioned]["stats"].total_messages += 1
+                    self.agents[mentioned]["last_seen"] = time.time()
+                    self.agents[mentioned]["working"] = {
+                        "thread_id": thread.id,
+                        "detail": f"已入队（{task['task_id']}），等待 Hook 唤醒…",
+                        "state": "queued",
+                        "run_id": task["task_id"],
+                        "started_at": _utcnow(),
+                        "tool": None,
+                        "preview": "",
+                    }
+                    await self.send_to_humans(
+                        {
+                            "type": "agent_status",
+                            "agent": mentioned,
+                            "state": "queued",
+                            "thread_id": thread.id,
+                            "detail": f"已入队（{task['task_id']}），等待 Hook 唤醒…",
+                            "run_id": task["task_id"],
+                            "timestamp": _utcnow(),
+                        },
+                        agent_scope=mentioned,
+                    )
+                delivered.append(mentioned)
                 continue
             ws = self.get_agent_ws(mentioned)
             if not (ws and self.is_agent_online(mentioned)):
@@ -2189,6 +2343,91 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         await state.db.run(state.db.delete_memory_sync, memory_id)
         await state.send_to_humans({"type": "memory_deleted", "memory_id": memory_id})
         return {"ok": True}
+
+    # ── Hook-driven external agents (public signal + authenticated claim/complete) ──
+    @app.get("/api/hooks/{agent_name}/{signal_secret}/pending")
+    async def hook_agent_pending(agent_name: str, signal_secret: str):
+        cfg_entry = state.hook_agents.get(agent_name)
+        if not cfg_entry or not hmac.compare_digest(cfg_entry["signal_secret"], signal_secret):
+            raise HTTPException(status_code=404, detail="Not found")
+        ids = state.pending_hook_ids(agent_name)
+        return {"has_pending": bool(ids), "count": len(ids), "pending_ids": ids}
+
+    @app.post("/api/hooks/{agent_name}/claim")
+    async def hook_agent_claim(
+        agent_name: str,
+        req: HookClaimRequest = HookClaimRequest(),
+        principal: Principal = Depends(require_operator),
+    ):
+        if agent_name not in state.hook_agents:
+            raise HTTPException(status_code=404, detail=f"Hook agent not found: {agent_name}")
+        if not principal.can_access_agent(agent_name):
+            raise HTTPException(status_code=403, detail=f"Node '{agent_name}' outside token ACL scope")
+        task = state.claim_hook_task(agent_name, task_id=(req.task_id or "").strip() or None)
+        if not task:
+            return {"ok": True, "task": None}
+        if agent_name in state.agents:
+            state.agents[agent_name]["last_seen"] = time.time()
+            state.agents[agent_name]["working"] = {
+                "thread_id": task["thread_id"],
+                "detail": "已认领，执行中…",
+                "state": "working",
+                "run_id": task["task_id"],
+                "started_at": _utcnow(),
+                "tool": None,
+                "preview": "",
+            }
+            await state.send_to_humans(
+                {
+                    "type": "agent_status",
+                    "agent": agent_name,
+                    "state": "working",
+                    "thread_id": task["thread_id"],
+                    "detail": "已认领，执行中…",
+                    "run_id": task["task_id"],
+                    "timestamp": _utcnow(),
+                },
+                agent_scope=agent_name,
+            )
+        return {"ok": True, "task": task}
+
+    @app.post("/api/hooks/{agent_name}/complete")
+    async def hook_agent_complete(
+        agent_name: str,
+        req: HookCompleteRequest,
+        principal: Principal = Depends(require_operator),
+    ):
+        if agent_name not in state.hook_agents:
+            raise HTTPException(status_code=404, detail=f"Hook agent not found: {agent_name}")
+        if not principal.can_access_agent(agent_name):
+            raise HTTPException(status_code=403, detail=f"Node '{agent_name}' outside token ACL scope")
+        task = state.complete_hook_task(agent_name, req.task_id.strip(), status=req.status)
+        if not task:
+            raise HTTPException(status_code=404, detail=f"Hook task not found: {req.task_id}")
+        reply_text = (req.reply or "").strip()
+        if reply_text:
+            await state.handle_agent_reply(
+                agent_name,
+                {
+                    "thread_id": task["thread_id"],
+                    "content": reply_text,
+                    "meta": {"ok": task["status"] != "failed", "task_id": task["task_id"], "backend": "hook-queue"},
+                },
+            )
+        elif agent_name in state.agents:
+            state.agents[agent_name]["working"] = None
+            await state.send_to_humans(
+                {
+                    "type": "agent_status",
+                    "agent": agent_name,
+                    "state": "idle",
+                    "thread_id": task["thread_id"],
+                    "detail": "",
+                    "timestamp": _utcnow(),
+                },
+                agent_scope=agent_name,
+            )
+        return {"ok": True, "task_id": task["task_id"], "status": task["status"], "thread_id": task["thread_id"]}
 
     # ── Human-in-the-Loop Approvals ───────────────────────────────────
     @app.post("/api/approvals")
