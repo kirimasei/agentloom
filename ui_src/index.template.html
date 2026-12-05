@@ -218,6 +218,13 @@ legend{padding:0 6px;font-weight:600}
 .badge{display:inline-block;font:12px var(--mono);border:1px solid var(--line);border-radius:6px;padding:0 6px;margin-right:6px;color:var(--soft)}
 .dlist{max-height:56vh;overflow:auto;margin:8px 0}
 #pv{max-height:64vh;overflow:auto;margin:10px 0}#pv img,#pv video{max-width:100%;border-radius:10px}#pv pre{white-space:pre-wrap;font:12.5px/1.5 var(--mono)}
+.mmedia-list{display:flex;flex-wrap:wrap;gap:10px;margin-top:10px}
+.mmedia{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--card);max-width:100%}
+.mmedia img{display:block;max-width:min(460px,100%);max-height:420px;object-fit:contain;cursor:zoom-in;background:#0001}
+.mmedia video{display:block;max-width:min(520px,100%);max-height:420px;background:#000}
+.mmedia audio{display:block;width:min(360px,100%);padding:8px}
+.mmedia .mmcap{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 10px;font-size:12px;color:var(--soft);border-top:1px solid var(--line)}
+.mmedia .mmcap span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .issued{border:1px solid var(--line);border-radius:10px;padding:12px;margin:12px 0 4px;word-break:break-all;font:13px var(--mono);background:var(--card)}
 @media(max-width:820px){#side{position:fixed;inset:0 auto 0 0;z-index:20;margin-left:-272px;box-shadow:var(--shadow)}#app.open #side{margin-left:0}#app.collapsed #side{margin-left:-272px}#app.open.collapsed #side{margin-left:0}.col{padding:8px 14px 30px}#dock{padding:0 10px 10px}.user .bub{max-width:92%}#in,#auth input{font-size:16px}#sub,#hintl{display:none}#top{padding:8px 8px}#title{max-width:none;flex:1;min-width:0}#topr .ib{padding:6px 5px}.hero{margin-top:6vh}.hero h1{font-size:26px}}
 @media(hover:none){.asst .hd .acts{opacity:1}}

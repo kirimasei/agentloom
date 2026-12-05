@@ -91,14 +91,44 @@ function metaLine(x){if(!x||typeof x!=='object')return'';const p=[];
  const u=x.usage||{};if(u.output_tokens)p.push(fmtN(u.output_tokens)+' tok');if(typeof x.cost_usd==='number')p.push('$'+x.cost_usd.toFixed(x.cost_usd<.1?4:2));
  if(x.unsolicited)p.push('后台任务');if(x.interrupted)p.push('<span class="err">已中断</span>');else if(x.ok===false)p.push('<span class="err">出错</span>');
  return(p.length?`<div class="mf">${p.join(' · ')}</div>`:'')+auditBlock(x)}
+const mediaCache=new Map(),mediaMetaCache=new Map();
+function mediaKind(ct,fn){const t=String(ct||'').split(';')[0].toLowerCase(),n=String(fn||'').toLowerCase();
+ if(/^image\/(png|jpe?g|gif|webp|bmp|svg)/.test(t)||/\.(png|jpe?g|gif|webp|bmp)$/.test(n))return'image';
+ if(/^video\/(mp4|webm|quicktime)/.test(t)||/\.(mp4|webm|mov)$/.test(n))return'video';
+ if(/^audio\/(mpeg|wav|ogg|mp4|webm)/.test(t)||/\.(mp3|wav|ogg|m4a)$/.test(n))return'audio';
+ return''}
+function artMetaOf(id){const list=(tinfo&&tinfo.artifacts)||[];return list.find(a=>a&&a.id===id)||mediaMetaCache.get(id)||null}
+function inlineMediaHtml(content){const ids=[...new Set([...String(content||'').matchAll(/\bart_[0-9]+_[a-f0-9]+\b/g)].map(x=>x[0]))];
+ if(!ids.length)return'';const cards=[];
+ for(const id of ids){const a=artMetaOf(id),k=a?mediaKind(a.content_type,a.filename):'unknown';
+  if(a&&!k)continue;
+  const cached=mediaCache.get(id),fn=a?a.filename:id;
+  const inner=cached&&k?mediaInnerHtml(id,k,cached,fn):`<div class="note" style="padding:10px 12px">正在加载预览…</div>`;
+  cards.push(`<div class="mmedia" data-mart="${esc(id)}" data-mkind="${esc(k)}" data-mname="${esc(fn)}">${inner}</div>`)}
+ return cards.length?`<div class="mmedia-list">${cards.join('')}</div>`:''}
+function mediaInnerHtml(id,k,url,fn){const body=k==='image'?`<img src="${url}" alt="${esc(fn)}" data-pv="${esc(id)}">`:k==='video'?`<video src="${url}" controls playsinline preload="metadata"></video>`:`<audio src="${url}" controls></audio>`;
+ return`${body}<div class="mmcap"><span title="${esc(fn)}">${esc(fn)}</span><button type="button" class="btn sm" data-f="${esc(id)}" data-fn="${esc(fn)}">下载</button></div>`}
+async function hydrateMedia(){const nodes=document.querySelectorAll('#feed .mmedia[data-mart]');
+ for(const el of nodes){const id=el.dataset.mart;if(!id||el.dataset.hydrated==='1')continue;el.dataset.hydrated='1';
+  let a=artMetaOf(id);
+  if(!a){const r0=await jfetch('/api/artifacts/'+encodeURIComponent(id));if(r0.ok&&r0.data){a=r0.data;mediaMetaCache.set(id,a)}}
+  if(!a){el.remove();continue}
+  const k=mediaKind(a.content_type,a.filename);if(!k){el.remove();continue}
+  if(a.size_bytes>200*1024*1024){el.innerHTML=`<div class="mmcap"><span>${esc(a.filename)}（文件过大，请下载）</span><button type="button" class="btn sm" data-f="${esc(id)}" data-fn="${esc(a.filename)}">下载</button></div>`;continue}
+  let url=mediaCache.get(id);
+  if(!url){const r=await api(`/api/artifacts/${encodeURIComponent(id)}/download?inline=1`).catch(()=>null);if(!r||!r.ok){el.innerHTML=`<div class="mmcap"><span>${esc(a.filename)}（加载失败）</span><button type="button" class="btn sm" data-f="${esc(id)}" data-fn="${esc(a.filename)}">下载</button></div>`;continue}
+   url=URL.createObjectURL(await r.blob());mediaCache.set(id,url)}
+  el.innerHTML=mediaInnerHtml(id,k,url,a.filename)}}
 function asstBody(m){const x=m.meta||{},tl=Array.isArray(x.timeline)?x.timeline:[];let lastText=-1;tl.forEach((t,i)=>{if(t.type==='text')lastText=i});
  const parts=tl.map((t,i)=>t.type==='tool'?toolCard({id:'h'+m.id+'_'+t.id,name:t.name,input:t.input,output:t.output,status:t.ok===false?'error':'done',parent:t.parent}):t.type==='text'&&i!==lastText?`<div class="md">${formatContent(t.text||'')}</div>`:'');
- parts.push(`<div class="md">${formatContent(m.content||'')}</div>`);return parts.join('')}
+ parts.push(`<div class="md">${formatContent(m.content||'')}</div>`);
+ const mm=inlineMediaHtml(m.content||'');if(mm)parts.push(mm);
+ return parts.join('')}
 function asstHead(n,extra){return`<div class="hd" style="--c:${col(n)}"><span class="av">${esc(mono(n))}</span><b>${esc(n)}</b>${extra||''}</div>`}
 function rowMsg(m,p,i){const s=m.sender||'unknown';
  if(m.role==='system'||s==='system')return`<div class="sys">${esc(m.content||'')}</div>`;
  if(m.role==='agent'||agents[s]&&m.role!=='human')return`<div class="msg asst" data-i="${i}">${asstHead(s,`<span>${clock(m.timestamp)}</span><span class="acts"><button type="button" class="cp">复制</button></span>`)}${asstBody(m)}${metaLine(m.meta)}</div>`;
- return`<div class="msg user" data-i="${i}"><div>${s!==me?`<div class="who">${esc(s)}</div>`:''}<div class="bub md">${formatContent(m.content||'')}</div></div></div>`}
+ return`<div class="msg user" data-i="${i}"><div>${s!==me?`<div class="who">${esc(s)}</div>`:''}<div class="bub md">${formatContent(m.content||'')}</div>${inlineMediaHtml(m.content||'')}</div></div>`}
 
 /* ── approvals ── */
 function aprCard(a,inline){const p=a.payload||{},opts=p.options||['allow_once','deny'],isTool=p.kind==='tool';
@@ -206,7 +236,7 @@ function renderFeed(force){const f=$('feed');
  if(!cur){f.innerHTML=heroHtml();renderDock();return}
  const near=f.scrollHeight-f.scrollTop-f.clientHeight<120;
  f.innerHTML=`<div class="col">${hasMore?'<p class="note" style="text-align:center">向上滚动加载更早的消息</p>':''}${msgs.map((m,i)=>rowMsg(m,msgs[i-1],i)).join('')}</div>`;
- renderLive();if(force||near){f.scrollTop=f.scrollHeight;$('jump').hidden=true}else $('jump').hidden=false}
+ hydrateMedia();renderLive();if(force||near){f.scrollTop=f.scrollHeight;$('jump').hidden=true}else $('jump').hidden=false}
 async function loadOlder(){if(!cur||!hasMore||loadingOlder||!msgs.length)return;loadingOlder=true;const f=$('feed'),h0=f.scrollHeight,my=seq;
  const r=await jfetch(`/api/threads/${encodeURIComponent(cur)}?limit=100&before=${encodeURIComponent(msgs[0].id)}`);
  if(my===seq&&r.ok){msgs=[...(r.data.messages||[]),...msgs];hasMore=!!r.data.has_more;renderFeed();f.scrollTop=f.scrollHeight-h0}loadingOlder=false}
@@ -317,7 +347,7 @@ function onMsg(m){switch(m.type){
   if(!cur&&m.thread_id&&pendingNew&&m.sender===me){cur=m.thread_id;pendingNew=false;msgs=[];tset={...newSettings};newSettings={};tinfo={topic:(m.content||'').replace(/^@[\w-]+\s*/,'').slice(0,60)};if($('tgt').value)localStorage.setItem('agentloom_tgt_'+cur,$('tgt').value);head()}
   if(m.thread_id&&m.thread_id!==cur){unread[m.thread_id]=(unread[m.thread_id]||0)+1;renderSide();if(m.role==='agent'&&catOf(threads[m.thread_id])==='work')notify(m.sender+' 回复了',plain(m.content).slice(0,120));break}
   if(!cur)break;msgs.push(m);if(m.role==='agent'&&document.hidden)notify(m.sender+' 回复了',plain(m.content).slice(0,120));renderFeed(m.sender===me);head();break}
- case'artifact_added':{const a=m.artifact;if(a&&a.thread_id&&a.thread_id===cur){fileCount++;head()}if($('fild').open)loadFiles();break}
+ case'artifact_added':{const a=m.artifact;if(a&&a.id){mediaMetaCache.set(a.id,a);if(a.thread_id&&a.thread_id===cur){fileCount++;tinfo.artifacts=[...(tinfo.artifacts||[]).filter(x=>x.id!==a.id),a];head();hydrateMedia()}}if($('fild').open)loadFiles();break}
  case'artifact_deleted':if(m.thread_id===cur&&fileCount>0){fileCount--;head()}break;
  case'memory_updated':case'memory_deleted':if($('memd').open)loadMems();break;
  case'error':toast(m.error||'连接异常');if(/token|secret/i.test(m.error||''))logout()}}
