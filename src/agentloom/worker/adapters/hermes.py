@@ -25,8 +25,24 @@ from agentloom.worker.adapters.openai_compat import call_openai_chat
 
 log = logging.getLogger("agentloom.worker.hermes")
 
-EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
-_VALID_EFFORTS = frozenset(EFFORTS)
+EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+DEFAULT_EFFORTS = ["low", "medium", "high"]
+_VALID_EFFORTS = frozenset(EFFORT_ORDER)
+
+
+def _efforts_for_model(model_id: str, model_caps: Optional[dict] = None) -> list[str]:
+    """Return official supported reasoning effort levels for a given model."""
+    if isinstance(model_caps, dict) and model_caps.get("reasoning") is False:
+        return []
+    m = (model_id or "").strip().lower()
+    base = m.rsplit("/", 1)[-1]
+    if base.startswith(("gpt-6", "gpt-5", "codex", "o1", "o3", "o4")):
+        return ["low", "medium", "high", "xhigh", "max"]
+    if "deepseek" in base:
+        return ["none", "low", "medium", "high"]
+    if "claude" in base:
+        return ["low", "medium", "high", "max"]
+    return list(DEFAULT_EFFORTS)
 
 
 def load_hermes_env(env_path: str = "~/.hermes/.env") -> dict[str, str]:
@@ -65,6 +81,7 @@ def _parse_model_options(payload: dict) -> tuple[list[dict], dict[str, str], str
             elif not default_provider and slug:
                 default_provider = slug
             p_models = p.get("models") or []
+            p_caps = p.get("capabilities") if isinstance(p.get("capabilities"), dict) else {}
             if not isinstance(p_models, list):
                 continue
             for m in p_models:
@@ -75,7 +92,11 @@ def _parse_model_options(payload: dict) -> tuple[list[dict], dict[str, str], str
                     model_providers[mid] = slug
                 if mid not in seen:
                     seen.add(mid)
-                    entry: dict = {"id": mid, "label": mid}
+                    entry: dict = {
+                        "id": mid,
+                        "label": mid,
+                        "efforts": _efforts_for_model(mid, p_caps.get(mid)),
+                    }
                     if slug:
                         entry["desc"] = slug
                     models.append(entry)
@@ -83,7 +104,7 @@ def _parse_model_options(payload: dict) -> tuple[list[dict], dict[str, str], str
     default_model = str((payload or {}).get("model") or "").strip() if isinstance(payload, dict) else ""
     if default_model and default_model not in seen:
         seen.add(default_model)
-        models.append({"id": default_model, "label": default_model})
+        models.append({"id": default_model, "label": default_model, "efforts": _efforts_for_model(default_model)})
     if not default_provider and isinstance(payload, dict):
         default_provider = str(payload.get("provider") or "").strip()
 
@@ -192,8 +213,26 @@ class HermesAdapter(BaseAdapter):
         for mid in (self.default_model, self._gateway_default_model):
             if mid and mid not in seen:
                 seen.add(mid)
-                models.append({"id": mid, "label": mid})
+                models.append({"id": mid, "label": mid, "efforts": _efforts_for_model(mid)})
         return models
+
+    def _supported_efforts_union(self, models: list[dict]) -> list[str]:
+        found: set[str] = set()
+        for m in models:
+            if m.get("id") and isinstance(m.get("efforts"), list):
+                found.update(m["efforts"])
+        if not found:
+            return list(DEFAULT_EFFORTS)
+        return [e for e in EFFORT_ORDER if e in found]
+
+    def _allowed_efforts_for(self, model: str) -> list[str]:
+        target = model or self.default_model or self._gateway_default_model
+        if target:
+            for m in self._discovered_models:
+                if m.get("id") == target and isinstance(m.get("efforts"), list):
+                    return m["efforts"]
+            return _efforts_for_model(target)
+        return list(EFFORT_ORDER)
 
     def capabilities(self) -> dict:
         if (
@@ -203,9 +242,10 @@ class HermesAdapter(BaseAdapter):
             and (time.monotonic() - self._last_discover_at >= 5.0)
         ):
             self._discover_models_sync(timeout=2.0)
+        models = self._models_list()
         return {
-            "models": self._models_list(),
-            "efforts": list(EFFORTS),
+            "models": models,
+            "efforts": self._supported_efforts_union(models),
             "features": ["stream_text", "settings"],
             "defaults": {
                 "model": self.default_model or self._gateway_default_model,
@@ -223,6 +263,8 @@ class HermesAdapter(BaseAdapter):
         s = settings if isinstance(settings, dict) else {}
         model = str(s.get("model") or self.default_model or "").strip()
         effort = self._normalize_effort(s.get("effort") or self.default_effort)
+        if effort and effort not in self._allowed_efforts_for(model):
+            effort = ""
         system_prompt = str(s.get("system_prompt") or self.default_system_prompt or "").strip()
         return {
             "model": model,

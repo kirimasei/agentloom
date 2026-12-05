@@ -37,6 +37,7 @@ const MODE_ICON={manual:'🔒',acceptEdits:'✎',plan:'📋',yolo:'⚡',auto:'�
 const YOLO_TEXT='全部放行：除硬禁止规则（读取凭据文件、删除系统根目录等破坏性命令）外，所有操作都会自动执行，不再弹审批卡；自动放行的高危操作会记录在回复下方的审计里。确定切换吗？';
 const EFFORT={none:'关',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'超高',max:'最大',ultra:'极限'};
 const effortLabel=e=>EFFORT[e]?`${EFFORT[e]}（${e}）`:e;
+function effortsFor(c,m,dm){if(!c)return[];const id=m||dm||'';const item=(c.models||[]).find(x=>x.id===id);if(item&&Array.isArray(item.efforts))return item.efforts;return c.efforts||[]}
 function modeLabel(c,id){const m=((c&&c.permission_modes)||[]).find(x=>x.id===id);return m?m.label:id}
 const shortModel=m=>String(m||'').replace(/^claude-/,'').replace(/-\d{8}$/,'');
 const canControl=()=>!!(princ&&princ.can_control);
@@ -228,11 +229,12 @@ function renderPills(){const s=$('tgt'),list=names(),v=s.dataset.ready&&(s.value
   el.innerHTML=main.map(opt).join('')+(adv.length?`<optgroup label="高级">${adv.map(opt).join('')}</optgroup>`:'');el.value=opts.some(o=>o.id===val)?val:'';
   const sel=opts.find(o=>o.id===el.value);el.title=tip+(sel&&sel.desc?'：'+sel.desc:'')};
  const hasModels=!!(c&&((c.models||[]).some(m=>m.id)||cs.model||d.model));
- const hasEfforts=!!(c&&(c.efforts||[]).length);
+ const effs=effortsFor(c,cs.model,d.model);
+ const hasEfforts=effs.length>0;
  const hasModes=!!(c&&(c.permission_modes||[]).length);
  if(hasModels){const models=[{id:'',label:'默认 · '+(d.model?modelLabel(c,d.model):'自动'),desc:'使用节点默认模型'},...(c.models||[]).filter(m=>m.id)];if(cs.model&&!models.some(m=>m.id===cs.model))models.push({id:cs.model,label:shortModel(cs.model)});
   fill('pm',models,cs.model||'','模型')}else $('pm').hidden=true;
- if(hasEfforts){fill('pe',[{id:'',label:'强度 · 默认'+(d.effort?`（${EFFORT[d.effort]||d.effort}）`:'')},...(c.efforts||[]).map(e=>({id:e,label:'强度 · '+(EFFORT[e]||e)}))],cs.effort||'','推理强度')}else $('pe').hidden=true;
+ if(hasEfforts){fill('pe',[{id:'',label:'强度 · 默认'+(d.effort&&effs.includes(d.effort)?`（${EFFORT[d.effort]||d.effort}）`:'')},...effs.map(e=>({id:e,label:'强度 · '+(EFFORT[e]||e)}))],effs.includes(cs.effort)?cs.effort:'','推理强度')}else $('pe').hidden=true;
  if(hasModes){const dm=d.permission_mode||'manual';
   fill('pp',[{id:'',label:`${MODE_ICON[dm]||''} 默认 · ${modeLabel(c,dm)}`,desc:'使用节点默认权限模式'},...(c.permission_modes||[]).map(m=>({...m,label:`${MODE_ICON[m.id]||''} ${m.label}`}))],cs.permission_mode||'','权限模式（Shift+Tab 切换）')}else $('pp').hidden=true;
  $('in').placeholder=cur&&closed?'对话已关闭，重开后可继续。':n?`给 ${n} 发消息…`:'输入消息，用 @节点 指定接收者…'}
@@ -378,8 +380,9 @@ async function openSettings(){let data={settings:{},agent_caps:{}};
   const sel=(k,opts)=>`<select data-k="${k}">${opts.filter(o=>!o.advanced).map(o=>o1(o,s[k])).join('')}${opts.some(o=>o.advanced)?`<optgroup label="高级">${opts.filter(o=>o.advanced).map(o=>o1(o,s[k])).join('')}</optgroup>`:''}</select>`;
   const models=[{id:'',label:'默认'+(dd.model?`（${modelLabel(c,dd.model)}）`:'')},...(c.models||[]).filter(m=>m.id)];if(s.model&&!models.some(m=>m.id===s.model))models.push({id:s.model,label:s.model});
   const modes=[{id:'',label:'默认'+(dd.permission_mode?`（${modeLabel(c,dd.permission_mode)}）`:'')},...(c.permission_modes||[])];
+  const effs=effortsFor(c,s.model,dd.model);
   const fields=[`<label class="fld">模型${sel('model',models)}</label>`];
-  if((c.efforts||[]).length)fields.push(`<label class="fld">推理强度${effortSlider(c,s.effort,dd.effort)}</label>`);
+  if((c.efforts||[]).length||effs.length)fields.push(`<label class="fld" data-eff-fld="1"${effs.length?'':' hidden'}>推理强度${effortSlider(effs,s.effort,dd.effort)}</label>`);
   if((c.permission_modes||[]).length)fields.push(`<label class="fld">权限模式${sel('permission_mode',modes)}</label>`);
   if(feats.includes('cwd')||dd.cwd||s.cwd)fields.push(`<label class="fld">工作目录<input data-k="cwd" value="${esc(s.cwd||'')}" placeholder="${esc(dd.cwd||'~')}"></label>`);
   const resetBtn=cur&&feats.includes('sessions')?`<button type="button" class="btn sm" data-reset="${esc(n)}" style="align-self:flex-end">新会话（清空上下文）</button>`:'';
@@ -397,8 +400,9 @@ async function saveReview(){if(!$('revfs'))return true;const en=$('reven').check
   const r=await jfetch(u,{method:'PUT',headers:jh,body:JSON.stringify({approvers,minutes:+$('revmin').value||120,max_decisions:+$('revmax').value||20})});return r.ok}
  if(revWasActive){const r=await jfetch(u,{method:'DELETE'});return r.ok}return true}
 function effortName(v,def){return v?(EFFORT[v]||v):'默认'+(def?`（${EFFORT[def]||def}）`:'')}
-function effortSlider(c,val,def){const levels=['',...((c&&c.efforts)||[])],i=Math.max(0,levels.indexOf(val||''));
- return`<span class="slider" data-def="${esc(def||'')}"><input type="range" min="0" max="${levels.length-1}" step="1" value="${i}" data-levels="${esc(levels.join(','))}" aria-label="推理强度"><output>${esc(effortName(levels[i],def))}</output><input type="hidden" data-k="effort" value="${esc(levels[i])}"></span>`}
+function effortSlider(effsOrCaps,val,def){const list=Array.isArray(effsOrCaps)?effsOrCaps:((effsOrCaps&&effsOrCaps.efforts)||[]);const levels=['',...list],i=Math.max(0,levels.indexOf(val||''));
+ const effDef=def&&list.includes(def)?def:'';
+ return`<span class="slider" data-def="${esc(effDef)}"><input type="range" min="0" max="${levels.length-1}" step="1" value="${i}" data-levels="${esc(levels.join(','))}" aria-label="推理强度"><output>${esc(effortName(levels[i],effDef))}</output><input type="hidden" data-k="effort" value="${esc(levels[i])}"></span>`}
 function syncSlider(r){const sl=r.closest('.slider'),v=r.dataset.levels.split(',')[r.value]||'';sl.querySelector('[data-k=effort]').value=v;sl.querySelector('output').textContent=effortName(v,sl.dataset.def)}
 async function saveSettings(){document.querySelectorAll('#setbody .slider input[type=range]').forEach(syncSlider);
  if([...document.querySelectorAll('#setbody select[data-k=permission_mode]')].some(x=>x.value==='yolo')&&localStorage.getItem('agentloom_yolo_ok')!=='1'){if(!confirm(YOLO_TEXT))return;localStorage.setItem('agentloom_yolo_ok','1')}
@@ -451,12 +455,14 @@ let agEdit='';function openAgentLabel(n){n=n||tgtAgent()||names()[0];if(!n)retur
  const hasDef=!!(c&&((c.models||[]).some(m=>m.id)||(c.efforts||[]).length||(c.permission_modes||[]).length||(c.features||[]).includes('settings')));
  const defFields=[];
  if(hasDef){
+  const effs=effortsFor(c,nd.model,wd.model);
   defFields.push(`<label class="fld">默认模型<select id="agdm">${so([{id:'',label:'节点自身默认'+(wd.model?`（${modelLabel(c,wd.model)}）`:'')},...(c.models||[]).filter(x=>x.id)],nd.model)}</select></label>`);
-  if((c.efforts||[]).length)defFields.push(`<label class="fld">默认推理强度<select id="agde">${so([{id:'',label:'节点自身默认'+(wd.effort?`（${EFFORT[wd.effort]||wd.effort}）`:'')},...(c.efforts||[]).map(e=>({id:e,label:EFFORT[e]||e}))],nd.effort)}</select></label>`);
+  if((c.efforts||[]).length||effs.length)defFields.push(`<label class="fld" id="agde-fld"${effs.length?'':' hidden'}>默认推理强度<select id="agde">${so([{id:'',label:'节点自身默认'+(wd.effort&&effs.includes(wd.effort)?`（${EFFORT[wd.effort]||wd.effort}）`:'')},...effs.map(e=>({id:e,label:EFFORT[e]||e}))],effs.includes(nd.effort)?nd.effort:'')}</select></label>`);
   if((c.permission_modes||[]).length)defFields.push(`<label class="fld">默认权限模式<select id="agdp">${so([{id:'',label:'节点自身默认'+(wd.permission_mode?`（${modeLabel(c,wd.permission_mode)}）`:'')},...(c.permission_modes||[])],nd.permission_mode)}</select></label>`);
  }
  $('agdef').innerHTML=hasDef?`<div class="grid4">${defFields.join('')}</div>
   <p class="hint">优先级：对话里的设置 &gt; 这里的节点默认 &gt; 节点启动参数。修改后会立即推送给该节点最近 24 小时内活跃的会话。</p>`:'<p class="hint">该节点不支持会话设置。</p>';
+ if($('agdm')&&$('agde')){$('agdm').onchange=()=>{const ne=effortsFor(c,$('agdm').value,wd.model),curE=$('agde').value;$('agde-fld').hidden=!ne.length;$('agde').innerHTML=so([{id:'',label:'节点自身默认'+(wd.effort&&ne.includes(wd.effort)?`（${EFFORT[wd.effort]||wd.effort}）`:'')},...ne.map(e=>({id:e,label:EFFORT[e]||e}))],ne.includes(curE)?curE:'')}}
  if(!$('agd').open)$('agd').showModal()}
 async function saveAgentLabel(){const body={region:$('agr').value.trim(),mono:$('agm').value.trim(),color:$('agc').value.trim()};
  if($('agdp')&&$('agdp').value==='yolo'&&localStorage.getItem('agentloom_yolo_ok')!=='1'){if(!confirm(YOLO_TEXT))return;localStorage.setItem('agentloom_yolo_ok','1')}
@@ -537,6 +543,7 @@ function boot(){
  $('tk').onclick=()=>{$('iss').innerHTML='';$('tkd').showModal();loadTk()};$('tkx').onclick=()=>$('tkd').close();$('mk').onclick=mkTk;
  $('ags').onclick=saveAgentLabel;$('agx').onclick=()=>$('agd').close();$('agsel').onchange=()=>openAgentLabel($('agsel').value);$('nodes').onclick=()=>openAgentLabel();
  $('setbody').addEventListener('input',e=>{if(e.target.matches('.slider input[type=range]'))syncSlider(e.target)});
+ $('setbody').addEventListener('change',e=>{if(!e.target.matches('select[data-k=model]'))return;const fs=e.target.closest('fieldset[data-agent]');if(!fs)return;const n=fs.dataset.agent,c=capsOf(n),d=defsOf(n),fld=fs.querySelector('[data-eff-fld]');if(!c||!fld)return;const effs=effortsFor(c,e.target.value,d.model),curE=(fs.querySelector('[data-k=effort]')||{}).value||'';fld.hidden=!effs.length;fld.innerHTML='推理强度'+effortSlider(effs,effs.includes(curE)?curE:'',d.effort)});
  document.addEventListener('contextmenu',e=>{const el=e.target.closest&&e.target.closest('.ag[data-n]');if(el&&canControl()){e.preventDefault();openAgentLabel(el.dataset.n);return}
   const ti=e.target.closest&&e.target.closest('.ti[data-t]');if(ti){e.preventDefault();openTmenu(ti.dataset.t,e.clientX,e.clientY)}});
  document.addEventListener('click',e=>{if(!$('tmenu').hidden&&!e.target.closest('#tmenu'))$('tmenu').hidden=true},true);

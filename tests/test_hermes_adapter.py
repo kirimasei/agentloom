@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from agentloom.worker.adapters import RunContext, create_adapter
-from agentloom.worker.adapters.hermes import EFFORTS, HermesAdapter, _parse_model_options
+from agentloom.worker.adapters.hermes import HermesAdapter, _efforts_for_model, _parse_model_options
 
 
 SAMPLE_MODEL_OPTIONS = {
@@ -32,12 +32,20 @@ def test_parse_model_options():
     models, providers, default_model, default_provider = _parse_model_options(SAMPLE_MODEL_OPTIONS)
     ids = [m["id"] for m in models]
     assert ids == ["", "deepseek-v4-1-flash", "gpt-6.1-sol"]
+    assert models[1]["efforts"] == ["none", "low", "medium", "high"]
+    assert models[2]["efforts"] == ["low", "medium", "high", "xhigh", "max"]
     assert providers == {
         "deepseek-v4-1-flash": "newapi",
         "gpt-6.1-sol": "newapi",
     }
     assert default_model == "deepseek-v4-1-flash"
     assert default_provider == "newapi"
+
+
+def test_efforts_for_model_non_reasoning():
+    assert _efforts_for_model("plain-model", {"reasoning": False}) == []
+    assert _efforts_for_model("gpt-6.1-sol") == ["low", "medium", "high", "xhigh", "max"]
+    assert _efforts_for_model("deepseek-v4-1-flash") == ["none", "low", "medium", "high"]
 
 
 def test_capabilities_with_discovered_models():
@@ -55,10 +63,14 @@ def test_capabilities_with_discovered_models():
 
     caps = adapter.capabilities()
     assert [m["id"] for m in caps["models"]] == ["", "deepseek-v4-1-flash", "gpt-6.1-sol"]
-    assert caps["efforts"] == EFFORTS
+    assert caps["efforts"] == ["none", "low", "medium", "high", "xhigh", "max"]
     assert "settings" in caps["features"]
     assert caps["defaults"] == {"model": "deepseek-v4-1-flash", "effort": "high"}
     assert adapter.build_meta() == {"backend": "hermes-api", "model": "deepseek-v4-1-flash"}
+    # Incompatible effort for gpt-6.1-sol ("none") is safely dropped
+    assert adapter._effective({"model": "gpt-6.1-sol", "effort": "none"})["effort"] == ""
+    assert adapter._effective({"model": "gpt-6.1-sol", "effort": "xhigh"})["effort"] == "xhigh"
+    assert adapter._effective({"model": "deepseek-v4-1-flash", "effort": "none"})["effort"] == "none"
 
 
 def test_capabilities_graceful_fallback_when_discovery_fails():
