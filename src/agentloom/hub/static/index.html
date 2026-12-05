@@ -218,10 +218,10 @@ legend{padding:0 6px;font-weight:600}
 .badge{display:inline-block;font:12px var(--mono);border:1px solid var(--line);border-radius:6px;padding:0 6px;margin-right:6px;color:var(--soft)}
 .dlist{max-height:56vh;overflow:auto;margin:8px 0}
 #pv{max-height:64vh;overflow:auto;margin:10px 0}#pv img,#pv video{max-width:100%;border-radius:10px}#pv pre{white-space:pre-wrap;font:12.5px/1.5 var(--mono)}
-.mmedia-list{display:flex;flex-wrap:wrap;gap:10px;margin-top:10px}
-.mmedia{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--card);max-width:100%}
-.mmedia img{display:block;max-width:min(460px,100%);max-height:420px;object-fit:contain;cursor:zoom-in;background:#0001}
-.mmedia video{display:block;max-width:min(520px,100%);max-height:420px;background:#000}
+.mmedia-list{display:flex;flex-wrap:wrap;align-items:flex-start;gap:10px;margin-top:10px}
+.mmedia{display:inline-flex;flex-direction:column;width:fit-content;max-width:min(520px,100%);border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--card)}
+.mmedia img{display:block;width:auto;max-width:100%;max-height:420px;height:auto;cursor:zoom-in}
+.mmedia video{display:block;max-width:100%;max-height:420px;background:#000}
 .mmedia audio{display:block;width:min(360px,100%);padding:8px}
 .mmedia .mmcap{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 10px;font-size:12px;color:var(--soft);border-top:1px solid var(--line)}
 .mmedia .mmcap span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
