@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.1
+
+### Added
+- **Hermes adapter model & reasoning effort selection**: auto-discovers configured models and providers via Hermes `GET /api/model/options?include_unconfigured=false` (with lazy retry on gateway startup), routes per-request `model` + `provider` and `model_options.reasoning_effort` over HTTP API (and `-m` / `--reasoning` on CLI fallback), and binds official supported reasoning effort levels per model.
+- **Hook-driven external agents (`hook_agents.json`)**: virtual online queue nodes (e.g. `@muse`) with an unauthenticated minimal signal endpoint (`GET /api/hooks/{agent}/{secret}/pending`), authenticated `POST /api/hooks/{agent}/claim` (clears pending immediately to prevent duplicate wakeups), and `POST /api/hooks/{agent}/complete` (posts reply back to the original thread).
+- **Inline media previews in chat**: messages referencing image (`png`/`jpg`/`webp`/`gif`), video (`mp4`/`webm`/`mov`), or audio artifact IDs now render inline preview cards / players directly inside chat bubbles with click-to-zoom and download buttons.
+- **Memory lifecycle improvements**: `[[MEMORY_FORGET: <id>]]` directive for agents to soft-archive outdated memories, `[mem_id]` tags in injected memory blocks, `POST /api/memories/prune` admin endpoint, stale zero-overlap memory filtering (>30 days), smarter title+content dedupe, and stricter save instructions to prevent noisy per-turn writes.
+
+### Changed
+- Console pills, thread settings dialog, and node defaults dialog now render model, effort, permission mode, and cwd controls conditionally based on each adapter's declared `capabilities`, and dynamically update effort options when switching models.
+
 ## 0.5.0
 
 ### Added
