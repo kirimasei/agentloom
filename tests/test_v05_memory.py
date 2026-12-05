@@ -3,8 +3,8 @@
 import httpx
 import pytest
 
-from agentloom.hub.memory import plan_dedupe, rank, select_for_injection, similarity, terms
-from agentloom.protocol import extract_memory_directives, format_memories
+from agentloom.hub.memory import find_stale_memories, plan_dedupe, rank, select_for_injection, similarity, terms
+from agentloom.protocol import extract_memory_directives, extract_memory_forget_directives, format_memories
 from test_v4_features import ADMIN, Hub, Scripted, agent_msgs, claude_adapter
 
 H = {"X-Token": ADMIN}
@@ -56,6 +56,21 @@ def test_directive_options_and_tiered_format():
     assert items == [{"scope": "agent:x", "title": "标题", "content": "内容", "supersedes": "mem_9", "pin": True}]
     block = format_memories([{**_m(1, "a", "A"), "tier": "core"}, {**_m(2, "b", "B"), "tier": "relevant"}])
     assert block.index("核心（始终有效）") < block.index("与本条消息相关")
+    assert "[mem_1]" in block and "[mem_2]" in block
+    forgets = extract_memory_forget_directives("ok\n[[MEMORY_FORGET: mem_42 | outdated]]")
+    assert forgets == [{"memory_id": "mem_42", "reason": "outdated"}]
+
+
+def test_stale_memory_skipped_on_zero_overlap_and_prunable():
+    old = _m(1, "旧排障", "临时修复了某个网络抖动", updated="2025-01-01T00:00:00+00:00")
+    old["use_count"] = 0
+    fresh = _m(2, "当前规范", "代码放在 D:/Projects", updated="2026-12-05T00:00:00+00:00")
+    picked = select_for_injection([old, fresh], "查看项目目录", budget=6000, stale_days=30)
+    assert [m["id"] for m in picked] == ["mem_2"]
+    # When query explicitly matches the old memory, it is still recalled
+    recalled = select_for_injection([old, fresh], "网络抖动", budget=6000, stale_days=30)
+    assert {m["id"] for m in recalled} == {"mem_1", "mem_2"}
+    assert [m["id"] for m in find_stale_memories([old, fresh], max_age_days=45)] == ["mem_1"]
 
 
 # ── hub integration ──────────────────────────────────────────────────────
@@ -115,6 +130,14 @@ async def test_injection_merge_supersede_pin_and_dedupe(tmp_path):
             op = (await c.post(f"{hub.base}/api/tokens", headers=H, json={"name": "op", "role": "operator"})).json()["token"]
             assert (await c.post(f"{hub.base}/api/memories/dedupe", headers={"X-Token": op}, json={})).status_code == 403
             assert len(dups) == 3
+
+            # agent-initiated [[MEMORY_FORGET: id]] soft-archives an outdated memory
+            temp_mem = await add(scope="agent:bot", title="临时状态", content="工具刚恢复")
+            bot.replies = [f"done\n[[MEMORY_FORGET: {temp_mem['id']} | one-off]]"]
+            r = await c.post(f"{hub.base}/api/send", headers=H, json={"sender": "me", "role": "human", "content": "@bot 清理过期记忆", "thread_id": tid, "wait_for_reply": True, "timeout": 20})
+            assert "已归档过期记忆" in r.json()["replies"][0]["content"]
+            still_active = (await c.get(f"{hub.base}/api/memories?scope=agent:bot", headers=H)).json()["memories"]
+            assert all(m["id"] != temp_mem["id"] for m in still_active)
 
 
 @pytest.mark.asyncio

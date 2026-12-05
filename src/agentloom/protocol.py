@@ -101,12 +101,16 @@ def format_memories(memories: list[dict], header: str = "[共享长期记忆]") 
     core = [m for m in memories if m.get("tier") == "core"]
     rel = [m for m in memories if m.get("tier") != "core"]
     lines = [header]
+    def _line(m: dict) -> str:
+        mid = f"[{m.get('id')}] " if m.get("id") else ""
+        return f"- {mid}({m.get('scope')}) {m.get('title')}: {m.get('content')}"
+
     if core:
         lines.append("核心（始终有效）：")
-        lines += [f"- ({m.get('scope')}) {m.get('title')}: {m.get('content')}" for m in core]
+        lines += [_line(m) for m in core]
     if rel:
         lines.append("与本条消息相关：" if core else "相关记忆：")
-        lines += [f"- ({m.get('scope')}) {m.get('title')}: {m.get('content')}" for m in rel]
+        lines += [_line(m) for m in rel]
     return "\n".join(lines)
 
 
@@ -133,6 +137,10 @@ def format_pending_approvals(items: list[dict]) -> str:
 MEMORY_BLOCK_PATTERN = re.compile(
     r"^[ \t]*\[\[MEMORY:\s*([^\]|\n]+?)\s*(?:\|\s*([^\]\n]*?))?\s*\]\][ \t]*\n(.*?)\n?[ \t]*\[\[/MEMORY\]\][ \t]*$",
     re.MULTILINE | re.DOTALL,
+)
+MEMORY_FORGET_PATTERN = re.compile(
+    r"^[ \t]*\[\[MEMORY_FORGET:\s*([^\]|\n]+?)\s*(?:\|\s*([^\]\n]*?))?\s*\]\][ \t]*$",
+    re.MULTILINE,
 )
 VALID_MEMORY_SCOPE = re.compile(r"^(global|project:[\w.\-]{1,64}|agent:[\w.\-]{1,64}|thread:[\w.\-]{1,80})$")
 
@@ -198,6 +206,35 @@ def replace_memory_directives(content: str, receipts: list[str]) -> str:
 
     for idx in range(0, len(parts), 2):
         parts[idx] = MEMORY_BLOCK_PATTERN.sub(_sub, parts[idx])
+    return "".join(parts)
+
+
+def extract_memory_forget_directives(content: str) -> list[dict]:
+    """Extract [[MEMORY_FORGET: mem_id | optional reason]] lines outside code fences."""
+    items: list[dict] = []
+    parts = _split_code(content)
+    for idx in range(0, len(parts), 2):
+        for m in MEMORY_FORGET_PATTERN.finditer(parts[idx]):
+            mid = (m.group(1) or "").strip()[:64]
+            if not mid:
+                continue
+            items.append({"memory_id": mid, "reason": (m.group(2) or "").strip()[:200]})
+    return items
+
+
+def replace_memory_forget_directives(content: str, receipts: list[str]) -> str:
+    """Replace [[MEMORY_FORGET: ...]] lines outside code fences with receipts."""
+    parts = _split_code(content)
+    it = iter(receipts)
+
+    def _sub(m: re.Match) -> str:
+        mid = (m.group(1) or "").strip()
+        if not mid:
+            return ""
+        return next(it, None) or f"🧹 已归档记忆：{mid}"
+
+    for idx in range(0, len(parts), 2):
+        parts[idx] = MEMORY_FORGET_PATTERN.sub(_sub, parts[idx])
     return "".join(parts)
 
 

@@ -35,11 +35,12 @@ def agentloom_instructions(name: str, extra_system_prompt: str = "", thread_extr
         "Your final answer of each turn is posted to the thread verbatim; your tool calls are shown live to the humans as cards.",
         "Files: attachments sent to you are already downloaded and their local paths are listed. To send files back, write them to disk and put `[[ARTIFACT_UPLOAD: /absolute/path]]` (optionally `| name.ext`) on its own line in your final answer; directories are zipped automatically. Never upload credentials.",
         f"Hand-off: to ask another agent for help, @mention it in your final answer (never mention yourself, @{name}).",
-        "Long-term shared memory: to remember a durable fact for future sessions and other agents, add a block to your final answer:",
+        "Long-term shared memory (BE STRICT — default is NOT to save): only save a memory when the user explicitly asks you to remember something, or when a durable cross-session rule/preference/architecture decision is established. NEVER save one-off troubleshooting results, temporary status updates (e.g. 'tool restored', 'project cleaned'), or single-task progress.",
+        "When updating an existing topic, reuse its exact title or add `| supersedes=<mem_id>` instead of creating a duplicate:",
         "[[MEMORY: scope | short title]]",
-        "the fact, decision or preference",
+        "the durable fact, decision or preference",
         "[[/MEMORY]]",
-        f"scope is global, project:<name> or agent:{name}. Only save things that will matter later.",
+        f"scope is global, project:<name> or agent:{name}. To archive an outdated injected memory, put `[[MEMORY_FORGET: <mem_id> | brief reason]]` on its own line.",
         "Some paths (credential files, the residential egress wrapper) are blocked by AgentLoom policy; do not try to work around a block — explain it instead.",
     ]
     if extra_system_prompt:

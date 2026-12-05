@@ -27,7 +27,7 @@ from pydantic import BaseModel
 from agentloom import __version__
 from agentloom.hub.auth import AuthManager, Principal
 from agentloom.hub.config import HubConfig
-from agentloom.hub.memory import find_similar, plan_dedupe, select_for_injection
+from agentloom.hub.memory import find_similar, find_stale_memories, plan_dedupe, select_for_injection
 from agentloom.hub.threadmeta import CATEGORIES as THREAD_CATEGORIES, classify, clean_llm_title, rule_title
 from agentloom.hub.db import HubDatabase
 from agentloom.protocol import (
@@ -462,6 +462,12 @@ class MemoryCreateRequest(BaseModel):
 
 class MemoryDedupeRequest(BaseModel):
     threshold: float = 0.6
+    dry_run: bool = True
+    scopes: Optional[list[str]] = None
+
+
+class MemoryPruneRequest(BaseModel):
+    max_age_days: int = 45
     dry_run: bool = True
     scopes: Optional[list[str]] = None
 
@@ -2144,6 +2150,25 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
                         await state.send_to_humans({"type": "memory_updated", "memory": mem})
         return {"ok": True, "dry_run": req.dry_run, "groups": plan, "superseded": applied}
 
+    @app.post("/api/memories/prune")
+    async def prune_memories(req: MemoryPruneRequest, admin: Principal = Depends(require_admin)):
+        scopes = [normalize_memory_scope(x) for x in req.scopes] if req.scopes else None
+        rows = await state.db.run(state.db.list_memories_sync, scopes, "", 5000)
+        stale = find_stale_memories(rows, max_age_days=max(1, int(req.max_age_days or 45)))
+        archived = 0
+        if not req.dry_run:
+            for item in stale:
+                mem = await state.db.run(state.db.update_memory_sync, item["id"], {"superseded_by": "expired"}, admin.name)
+                if mem:
+                    archived += 1
+                    await state.send_to_humans({"type": "memory_updated", "memory": mem})
+        return {
+            "ok": True,
+            "dry_run": req.dry_run,
+            "candidates": [{"id": m["id"], "scope": m.get("scope"), "title": m.get("title"), "updated_at": m.get("updated_at")} for m in stale],
+            "archived": archived,
+        }
+
     @app.patch("/api/memories/{memory_id}")
     async def update_memory(memory_id: str, req: MemoryUpdateRequest, principal: Principal = Depends(require_operator)):
         cur = await state.db.run(state.db.get_memory_sync, memory_id)
@@ -2600,6 +2625,31 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
                 await _ack(ok=False, error=f"保存失败：{exc}")
                 return
             await _ack(ok=True, memory_id=(mem or {}).get("id"), updated=action != "inserted", action=action)
+            return
+
+        if msg_type == "memory_forget":
+            req_id = str(msg.get("request_id") or "")
+
+            async def _ack_forget(**kw) -> None:
+                if req_id:
+                    await ws.send_text(json.dumps({"type": "memory_ack", "request_id": req_id, **kw}, ensure_ascii=False))
+
+            mid = str(msg.get("memory_id") or "").strip()
+            if not mid:
+                await _ack_forget(ok=False, error="缺少 memory_id")
+                return
+            cur_mem = await state.db.run(state.db.get_memory_sync, mid)
+            if not cur_mem or cur_mem.get("superseded_by"):
+                await _ack_forget(ok=False, error="记忆不存在或已失效")
+                return
+            mscope = str(cur_mem.get("scope") or "")
+            if mscope.startswith("agent:") and mscope != f"agent:{agent_name}":
+                await _ack_forget(ok=False, error="无权归档其他节点的私有记忆")
+                return
+            updated = await state.db.run(state.db.update_memory_sync, mid, {"superseded_by": "forgotten"}, agent_name)
+            if updated:
+                await state.send_to_humans({"type": "memory_updated", "memory": updated})
+            await _ack_forget(ok=True, memory_id=mid, title=(cur_mem.get("title") or mid))
             return
 
         if msg_type == "agent_usage":

@@ -35,10 +35,12 @@ from agentloom.protocol import (
     extract_approval_directives,
     extract_artifact_upload_directives,
     extract_memory_directives,
+    extract_memory_forget_directives,
     extract_mentions,
     format_memories,
     format_pending_approvals,
     replace_memory_directives,
+    replace_memory_forget_directives,
     sanitize_artifact_filename,
     to_http_url,
     to_ws_url,
@@ -725,33 +727,65 @@ class WorkerRunner:
         return "".join(parts)
 
     async def _process_memory_directives(self, reply: str, thread_id: str) -> str:
-        """Save [[MEMORY]] blocks and only claim success once the hub acknowledged the write."""
+        """Save [[MEMORY]] blocks and archive [[MEMORY_FORGET]] directives once the hub acknowledges them."""
         items = extract_memory_directives(reply)
-        if not items:
-            return reply
-        receipts: list[str] = []
-        loop = asyncio.get_running_loop()
-        for item in items:
-            req_id = f"mem_{secrets.token_hex(5)}"
-            fut: asyncio.Future = loop.create_future()
-            self._memory_acks[req_id] = fut
-            ack: Optional[dict] = None
-            try:
-                sent = await self.send_json({"type": "memory_save", "thread_id": thread_id, "request_id": req_id, **item})
-                if sent:
-                    with contextlib.suppress(asyncio.TimeoutError):
-                        ack = await asyncio.wait_for(fut, timeout=10)
-            finally:
-                self._memory_acks.pop(req_id, None)
-            if ack and ack.get("ok"):
-                action = ack.get("action") or ("updated" if ack.get("updated") else "inserted")
-                verb = {"updated": "已更新", "merged": "已合并到相似记忆"}.get(action, "已记住")
-                ref = f"（#{ack.get('memory_id')}）" if action == "merged" and ack.get("memory_id") else ""
-                receipts.append(f"🧠 {verb}（{item['scope']}）：{item['title']}{ref}")
-            else:
-                why = (ack or {}).get("error") or ("Hub 未确认" if sent else "连接已断开")
-                receipts.append(f"⚠️ 记忆未保存（{item['scope']}）：{item['title']} — {why}")
-        return replace_memory_directives(reply, receipts)
+        if items:
+            receipts: list[str] = []
+            loop = asyncio.get_running_loop()
+            for item in items:
+                req_id = f"mem_{secrets.token_hex(5)}"
+                fut: asyncio.Future = loop.create_future()
+                self._memory_acks[req_id] = fut
+                ack: Optional[dict] = None
+                try:
+                    sent = await self.send_json({"type": "memory_save", "thread_id": thread_id, "request_id": req_id, **item})
+                    if sent:
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            ack = await asyncio.wait_for(fut, timeout=10)
+                finally:
+                    self._memory_acks.pop(req_id, None)
+                if ack and ack.get("ok"):
+                    action = ack.get("action") or ("updated" if ack.get("updated") else "inserted")
+                    verb = {"updated": "已更新", "merged": "已合并到相似记忆"}.get(action, "已记住")
+                    ref = f"（#{ack.get('memory_id')}）" if action == "merged" and ack.get("memory_id") else ""
+                    receipts.append(f"🧠 {verb}（{item['scope']}）：{item['title']}{ref}")
+                else:
+                    why = (ack or {}).get("error") or ("Hub 未确认" if sent else "连接已断开")
+                    receipts.append(f"⚠️ 记忆未保存（{item['scope']}）：{item['title']} — {why}")
+            reply = replace_memory_directives(reply, receipts)
+
+        forgets = extract_memory_forget_directives(reply)
+        if forgets:
+            f_receipts: list[str] = []
+            loop = asyncio.get_running_loop()
+            for item in forgets:
+                req_id = f"mem_{secrets.token_hex(5)}"
+                fut = loop.create_future()
+                self._memory_acks[req_id] = fut
+                ack = None
+                try:
+                    sent = await self.send_json(
+                        {
+                            "type": "memory_forget",
+                            "thread_id": thread_id,
+                            "request_id": req_id,
+                            "memory_id": item["memory_id"],
+                            "reason": item.get("reason") or "",
+                        }
+                    )
+                    if sent:
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            ack = await asyncio.wait_for(fut, timeout=10)
+                finally:
+                    self._memory_acks.pop(req_id, None)
+                if ack and ack.get("ok"):
+                    title = ack.get("title") or item["memory_id"]
+                    f_receipts.append(f"🧹 已归档过期记忆：{title}（#{item['memory_id']}）")
+                else:
+                    why = (ack or {}).get("error") or ("Hub 未确认" if sent else "连接已断开")
+                    f_receipts.append(f"⚠️ 记忆未归档（#{item['memory_id']}）— {why}")
+            reply = replace_memory_forget_directives(reply, f_receipts)
+        return reply
 
     async def _upload_text(self, text: str, filename: str, thread_id: str) -> Optional[dict]:
         fd, path = tempfile.mkstemp(prefix="agentloom-reply-", suffix=".md")
@@ -822,8 +856,8 @@ class WorkerRunner:
                 if self.upload_roots
                 else "\n"
             )
-            + f"4. To save a durable fact to shared memory: `[[MEMORY: global|project:<name>|agent:{self.name} | title]]` "
-            f"on its own line, the content on the following lines, then `[[/MEMORY]]`."
+            + f"4. Shared memory (BE STRICT — default is NOT to save): only save when explicitly asked or for durable cross-session rules/preferences; never save one-off troubleshooting/status updates. Reuse existing title or `| supersedes=<mem_id>` to update; use `[[MEMORY_FORGET: <mem_id>]]` to archive outdated memories:\n"
+            f"`[[MEMORY: global|project:<name>|agent:{self.name} | title]]`\\ncontent\\n`[[/MEMORY]]`."
         )
 
     # ── message processing ────────────────────────────────────────────

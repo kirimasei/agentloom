@@ -24,6 +24,8 @@ _CJK = re.compile(r"[㐀-鿿豈-﫿]+")
 _STOP = {"the", "and", "for", "with", "this", "that", "from", "you", "are", "was", "will", "have", "not", "but"}
 
 DEDUPE_THRESHOLD = 0.6
+DEFAULT_STALE_DAYS = 30
+DEFAULT_PRUNE_AGE_DAYS = 45
 
 
 def terms(text: str) -> set[str]:
@@ -97,6 +99,7 @@ def select_for_injection(
     budget: int = 6000,
     max_items: int = 40,
     item_cap: int = 2000,
+    stale_days: int = DEFAULT_STALE_DAYS,
 ) -> list[dict]:
     """Pick what to inject: all core (pinned) memories within ``core_budget``, then the most relevant
     others within ``budget``. Returns copies with a ``tier`` field ('core' | 'relevant')."""
@@ -111,14 +114,19 @@ def select_for_injection(
         out.append({**m, "content": text, "tier": "core"})
         used += len(text)
     left = budget
-    has_query = bool(terms(query))
+    q_terms = terms(query)
+    has_query = bool(q_terms)
     # Everything fits -> inject all (in relevance order). Only under budget pressure does relevance cut.
     total = sum(min(len(m.get("content") or ""), item_cap) for m in rest)
     selective = total > budget or len(rest) > max(0, max_items - len(out))
     for score, m in rank(query, rest, thread_id, project):
         if len(out) >= max_items or left <= 0:
             break
-        if selective and has_query and score < 0.35 and not (thread_id and m.get("scope") == f"thread:{thread_id}"):
+        is_this_thread = bool(thread_id and m.get("scope") == f"thread:{thread_id}")
+        if not is_this_thread and stale_days > 0 and _age_days(m.get("updated_at") or "") > stale_days:
+            if has_query and not (terms(memory_text(m)) & q_terms):
+                continue  # stale and zero keyword overlap with current turn
+        if selective and has_query and score < 0.35 and not is_this_thread:
             continue  # unrelated to this message
         text = (m.get("content") or "")[:item_cap]
         if len(text) > left:
@@ -130,6 +138,17 @@ def select_for_injection(
     return out
 
 
+def _is_similar_pair(title_a: str, content_a: str, title_b: str, content_b: str, threshold: float) -> bool:
+    if title_a and title_a == title_b:
+        return True
+    s = similarity(f"{title_a}\n{content_a}", f"{title_b}\n{content_b}")
+    if s >= threshold:
+        return True
+    if title_a and title_b and similarity(title_a, title_b) >= 0.55 and similarity(content_a, content_b) >= 0.2:
+        return True
+    return False
+
+
 def find_similar(content: str, title: str, candidates: Iterable[dict], threshold: float = DEDUPE_THRESHOLD) -> Optional[dict]:
     """Best existing memory (same scope expected) that the new one should update instead of duplicate."""
     best: tuple[float, Optional[dict]] = (0.0, None)
@@ -137,12 +156,27 @@ def find_similar(content: str, title: str, candidates: Iterable[dict], threshold
     for m in candidates:
         if m.get("superseded_by"):
             continue
-        if title and (m.get("title") or "") == title:
+        mt = m.get("title") or ""
+        mc = m.get("content") or ""
+        if title and mt == title:
             return m
         s = similarity(new_text, memory_text(m))
-        if s > best[0]:
-            best = (s, m)
-    return best[1] if best[0] >= threshold else None
+        if _is_similar_pair(title, content, mt, mc, threshold) and s >= best[0]:
+            best = (max(s, 0.01), m)
+    return best[1]
+
+
+def find_stale_memories(memories: Iterable[dict], max_age_days: int = DEFAULT_PRUNE_AGE_DAYS) -> list[dict]:
+    """Return unpinned, active memories older than ``max_age_days`` with zero uses."""
+    stale: list[dict] = []
+    for m in memories:
+        if m.get("superseded_by") or m.get("pinned"):
+            continue
+        if int(m.get("use_count") or 0) > 0:
+            continue
+        if _age_days(m.get("updated_at") or "") > max_age_days:
+            stale.append(m)
+    return stale
 
 
 def plan_dedupe(memories: list[dict], threshold: float = DEDUPE_THRESHOLD) -> list[dict]:
@@ -162,8 +196,7 @@ def plan_dedupe(memories: list[dict], threshold: float = DEDUPE_THRESHOLD) -> li
             for other in items[i + 1 :]:
                 if other["id"] in taken:
                     continue
-                same_title = (keep.get("title") or "") and keep.get("title") == other.get("title")
-                if same_title or similarity(memory_text(keep), memory_text(other)) >= threshold:
+                if _is_similar_pair(keep.get("title") or "", keep.get("content") or "", other.get("title") or "", other.get("content") or "", threshold):
                     dups.append(other)
                     taken.add(other["id"])
             if dups:
