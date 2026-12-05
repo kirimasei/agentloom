@@ -35,7 +35,7 @@ const defsOf=n=>({...((capsOf(n)||{}).defaults||{}),...((agents[n]||{}).node_def
 const modelLabel=(c,id)=>{const m=((c&&c.models)||[]).find(x=>x.id===id);return m?m.label:shortModel(id)};
 const MODE_ICON={manual:'🔒',acceptEdits:'✎',plan:'📋',yolo:'⚡',auto:'🤖',dontAsk:'⛔'};
 const YOLO_TEXT='全部放行：除硬禁止规则（读取凭据文件、删除系统根目录等破坏性命令）外，所有操作都会自动执行，不再弹审批卡；自动放行的高危操作会记录在回复下方的审计里。确定切换吗？';
-const EFFORT={low:'低',medium:'中',high:'高',xhigh:'超高',max:'最大'};
+const EFFORT={none:'关',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'超高',max:'最大',ultra:'极限'};
 const effortLabel=e=>EFFORT[e]?`${EFFORT[e]}（${e}）`:e;
 function modeLabel(c,id){const m=((c&&c.permission_modes)||[]).find(x=>x.id===id);return m?m.label:id}
 const shortModel=m=>String(m||'').replace(/^claude-/,'').replace(/-\d{8}$/,'');
@@ -227,12 +227,14 @@ function renderPills(){const s=$('tgt'),list=names(),v=s.dataset.ready&&(s.value
  const fill=(id,opts,val,tip)=>{const el=$(id);el.hidden=!c;if(!c)return;const main=opts.filter(o=>!o.advanced),adv=opts.filter(o=>o.advanced);
   el.innerHTML=main.map(opt).join('')+(adv.length?`<optgroup label="高级">${adv.map(opt).join('')}</optgroup>`:'');el.value=opts.some(o=>o.id===val)?val:'';
   const sel=opts.find(o=>o.id===el.value);el.title=tip+(sel&&sel.desc?'：'+sel.desc:'')};
- if(c){const models=[{id:'',label:'默认 · '+(d.model?modelLabel(c,d.model):'自动'),desc:'使用节点默认模型'},...(c.models||[]).filter(m=>m.id)];if(cs.model&&!models.some(m=>m.id===cs.model))models.push({id:cs.model,label:shortModel(cs.model)});
-  fill('pm',models,cs.model||'','模型');
-  fill('pe',[{id:'',label:'强度 · 默认'+(d.effort?`（${EFFORT[d.effort]||d.effort}）`:'')},...(c.efforts||[]).map(e=>({id:e,label:'强度 · '+(EFFORT[e]||e)}))],cs.effort||'','推理强度');
-  const dm=d.permission_mode||'manual';
-  fill('pp',[{id:'',label:`${MODE_ICON[dm]||''} 默认 · ${modeLabel(c,dm)}`,desc:'使用节点默认权限模式'},...(c.permission_modes||[]).map(m=>({...m,label:`${MODE_ICON[m.id]||''} ${m.label}`}))],cs.permission_mode||'','权限模式（Shift+Tab 切换）')}
- else['pm','pe','pp'].forEach(id=>$(id).hidden=true);
+ const hasModels=!!(c&&((c.models||[]).some(m=>m.id)||cs.model||d.model));
+ const hasEfforts=!!(c&&(c.efforts||[]).length);
+ const hasModes=!!(c&&(c.permission_modes||[]).length);
+ if(hasModels){const models=[{id:'',label:'默认 · '+(d.model?modelLabel(c,d.model):'自动'),desc:'使用节点默认模型'},...(c.models||[]).filter(m=>m.id)];if(cs.model&&!models.some(m=>m.id===cs.model))models.push({id:cs.model,label:shortModel(cs.model)});
+  fill('pm',models,cs.model||'','模型')}else $('pm').hidden=true;
+ if(hasEfforts){fill('pe',[{id:'',label:'强度 · 默认'+(d.effort?`（${EFFORT[d.effort]||d.effort}）`:'')},...(c.efforts||[]).map(e=>({id:e,label:'强度 · '+(EFFORT[e]||e)}))],cs.effort||'','推理强度')}else $('pe').hidden=true;
+ if(hasModes){const dm=d.permission_mode||'manual';
+  fill('pp',[{id:'',label:`${MODE_ICON[dm]||''} 默认 · ${modeLabel(c,dm)}`,desc:'使用节点默认权限模式'},...(c.permission_modes||[]).map(m=>({...m,label:`${MODE_ICON[m.id]||''} ${m.label}`}))],cs.permission_mode||'','权限模式（Shift+Tab 切换）')}else $('pp').hidden=true;
  $('in').placeholder=cur&&closed?'对话已关闭，重开后可继续。':n?`给 ${n} 发消息…`:'输入消息，用 @节点 指定接收者…'}
 async function applySetting(k,v){const n=tgtAgent();if(!n)return;
  if(k==='permission_mode'&&v==='yolo'&&localStorage.getItem('agentloom_yolo_ok')!=='1'){if(!confirm(YOLO_TEXT)){renderPills();return}localStorage.setItem('agentloom_yolo_ok','1')}
@@ -240,6 +242,7 @@ async function applySetting(k,v){const n=tgtAgent();if(!n)return;
  const r=await jfetch(`/api/threads/${encodeURIComponent(cur)}/settings`,{method:'PUT',headers:jh,body:JSON.stringify({agent:n,settings:{[k]:v}})});
  if(r.ok){tset[n]=r.data.settings;renderPills();toast('已切换：'+({model:'模型',effort:'推理强度',permission_mode:'权限模式',cwd:'工作目录'}[k]||k)+' → '+(v||'默认'))}else toast('设置失败：'+errOf(r))}
 function cycleMode(){const n=tgtAgent(),c=capsOf(n);if(!c)return;const order=['manual','acceptEdits','plan','yolo'].filter(id=>(c.permission_modes||[]).some(m=>m.id===id));
+ if(!order.length)return;
  const curMode=curSettings(n).permission_mode||defsOf(n).permission_mode||'manual';const next=order[(order.indexOf(curMode)+1)%order.length];applySetting('permission_mode',next)}
 function renderAtts(){$('atts').innerHTML=atts.map(a=>`<span class="att ${a.status}" title="${esc(a.err||a.name)}"><span>${esc(a.name)}</span><small>${a.status==='uploading'?Math.floor(100*a.done/Math.max(1,a.size))+'%':a.status==='error'?'失败':fmt(a.size)}</small><button type="button" data-rmatt="${a.key}" aria-label="移除">×</button>${a.status==='uploading'?`<i class="bar" style="width:${Math.floor(100*a.done/Math.max(1,a.size))}%"></i>`:''}</span>`).join('');renderDock()}
 function workingHere(){return cur?names().filter(n=>{const a=agents[n];return a&&a.online&&a.working&&a.working.thread_id===cur}):[]}
@@ -366,16 +369,22 @@ function wsInsert(){const i=$('in');i.value+=(i.value&&!/\s$/.test(i.value)?' ':
 async function openSettings(){let data={settings:{},agent_caps:{}};
  if(cur){const r=await jfetch(`/api/threads/${encodeURIComponent(cur)}/settings`);if(r.ok)data=r.data}
  else{data.settings=JSON.parse(JSON.stringify(newSettings));data.agent_caps=Object.fromEntries(names().filter(capsOf).map(n=>[n,capsOf(n)]))}
- const caps=data.agent_caps||{},tg=tgtAgent();const list=Object.keys(caps).sort((a,b)=>(b===tg)-(a===tg)||a.localeCompare(b));
- $('sethint').textContent=cur?'模型与权限立即生效；推理强度、工作目录和附加提示会以同一会话（保留上下文）自动重启生效，若正在回复则在本轮结束后生效。':'这些设置会随新对话的第一条消息一起生效。';
- $('setbody').innerHTML=list.map(n=>{const c=caps[n]||{},s=(data.settings||{})[n]||{},d=c.defaults||{};
+ const hasSet=c=>!!(c&&((c.models||[]).some(m=>m.id)||(c.efforts||[]).length||(c.permission_modes||[]).length||(c.features||[]).includes('settings')));
+ const caps=data.agent_caps||{},tg=tgtAgent();const list=Object.keys(caps).filter(n=>hasSet(caps[n])).sort((a,b)=>(b===tg)-(a===tg)||a.localeCompare(b));
+ $('sethint').textContent=cur?'模型与权限立即生效；推理强度、工作目录和附加提示会在下一轮生效（支持长会话的节点会保留上下文自动重启）。':'这些设置会随新对话的第一条消息一起生效。';
+ $('setbody').innerHTML=list.map(n=>{const c=caps[n]||{},s=(data.settings||{})[n]||{},d=c.defaults||{},feats=c.features||[];
   const dd={...d,...((agents[n]||{}).node_defaults||{})};
   const o1=(o,v)=>`<option value="${esc(o.id)}"${String(v||'')===String(o.id)?' selected':''}${o.desc?` title="${esc(o.desc)}"`:''}>${esc(o.label)}${o.desc&&o.id?' — '+esc(o.desc):''}</option>`;
   const sel=(k,opts)=>`<select data-k="${k}">${opts.filter(o=>!o.advanced).map(o=>o1(o,s[k])).join('')}${opts.some(o=>o.advanced)?`<optgroup label="高级">${opts.filter(o=>o.advanced).map(o=>o1(o,s[k])).join('')}</optgroup>`:''}</select>`;
   const models=[{id:'',label:'默认'+(dd.model?`（${modelLabel(c,dd.model)}）`:'')},...(c.models||[]).filter(m=>m.id)];if(s.model&&!models.some(m=>m.id===s.model))models.push({id:s.model,label:s.model});
   const modes=[{id:'',label:'默认'+(dd.permission_mode?`（${modeLabel(c,dd.permission_mode)}）`:'')},...(c.permission_modes||[])];
-  return`<fieldset data-agent="${esc(n)}"><legend style="color:${col(n)}">${esc(n)}</legend><div class="grid4"><label class="fld">模型${sel('model',models)}</label><label class="fld">推理强度${effortSlider(c,s.effort,dd.effort)}</label><label class="fld">权限模式${sel('permission_mode',modes)}</label><label class="fld">工作目录<input data-k="cwd" value="${esc(s.cwd||'')}" placeholder="${esc(dd.cwd||'~')}"></label></div>
-  <div class="row2"><label class="fld" style="flex:1">附加系统提示<input data-k="system_prompt" value="${esc(s.system_prompt||'')}" placeholder="可选，例如：回答用中文，先给结论"></label>${cur?`<button type="button" class="btn sm" data-reset="${esc(n)}" style="align-self:flex-end">新会话（清空上下文）</button>`:''}</div></fieldset>`}).join('')||'<p class="hint">没有支持会话设置的节点在线（需要 v0.4 Worker，例如 --adapter claude）。</p>';
+  const fields=[`<label class="fld">模型${sel('model',models)}</label>`];
+  if((c.efforts||[]).length)fields.push(`<label class="fld">推理强度${effortSlider(c,s.effort,dd.effort)}</label>`);
+  if((c.permission_modes||[]).length)fields.push(`<label class="fld">权限模式${sel('permission_mode',modes)}</label>`);
+  if(feats.includes('cwd')||dd.cwd||s.cwd)fields.push(`<label class="fld">工作目录<input data-k="cwd" value="${esc(s.cwd||'')}" placeholder="${esc(dd.cwd||'~')}"></label>`);
+  const resetBtn=cur&&feats.includes('sessions')?`<button type="button" class="btn sm" data-reset="${esc(n)}" style="align-self:flex-end">新会话（清空上下文）</button>`:'';
+  return`<fieldset data-agent="${esc(n)}"><legend style="color:${col(n)}">${esc(n)}</legend><div class="grid4">${fields.join('')}</div>
+  <div class="row2"><label class="fld" style="flex:1">附加系统提示<input data-k="system_prompt" value="${esc(s.system_prompt||'')}" placeholder="可选，例如：回答用中文，先给结论"></label>${resetBtn}</div></fieldset>`}).join('')||'<p class="hint">没有支持会话设置的节点在线（需要支持 settings 的 Worker，例如 claude / codex / hermes）。</p>';
  revWasActive=false;if(cur&&canControl()){const g=((await jfetch(`/api/threads/${encodeURIComponent(cur)}/agent-approvals`)).data||{}).grant;revWasActive=!!(g&&g.active);$('setbody').insertAdjacentHTML('beforeend',reviewFieldset(g))}
  $('proj').value=((data.settings||{})['']||{}).project||'';$('setd').showModal()}
 function reviewFieldset(g){const on=!!(g&&g.active),ap=(g&&g.approvers||[]).join(', '),left=g&&g.remaining_seconds!=null?Math.round(g.remaining_seconds/60):null;
@@ -439,15 +448,20 @@ let agEdit='';function openAgentLabel(n){n=n||tgtAgent()||names()[0];if(!n)retur
  $('agsel').innerHTML=names().map(x=>`<option value="${esc(x)}">${esc(x)}</option>`).join('');$('agsel').value=n;
  const a=agents[n]||{},m=a.meta||{},c=capsOf(n),nd=a.node_defaults||{},wd=(c&&c.defaults)||{};$('agr').value=m.region||'';$('agm').value=m.mono||'';$('agc').value=m.color||'';
  const so=(opts,v)=>opts.map(o=>`<option value="${esc(o.id)}"${String(v||'')===String(o.id)?' selected':''}>${esc(o.label)}</option>`).join('');
- $('agdef').innerHTML=c?`<div class="grid4"><label class="fld">默认模型<select id="agdm">${so([{id:'',label:'节点自身默认'+(wd.model?`（${modelLabel(c,wd.model)}）`:'')},...(c.models||[]).filter(x=>x.id)],nd.model)}</select></label>
-  <label class="fld">默认推理强度<select id="agde">${so([{id:'',label:'节点自身默认'+(wd.effort?`（${EFFORT[wd.effort]||wd.effort}）`:'')},...(c.efforts||[]).map(e=>({id:e,label:EFFORT[e]||e}))],nd.effort)}</select></label>
-  <label class="fld">默认权限模式<select id="agdp">${so([{id:'',label:'节点自身默认'+(wd.permission_mode?`（${modeLabel(c,wd.permission_mode)}）`:'')},...(c.permission_modes||[])],nd.permission_mode)}</select></label></div>
-  <p class="hint">优先级：对话里的设置 &gt; 这里的节点默认 &gt; 节点启动参数。修改后会立即推送给该节点最近 24 小时内活跃的会话。</p>`:'<p class="hint">该节点不支持会话设置（需要 v0.4 claude 适配器）。</p>';
+ const hasDef=!!(c&&((c.models||[]).some(m=>m.id)||(c.efforts||[]).length||(c.permission_modes||[]).length||(c.features||[]).includes('settings')));
+ const defFields=[];
+ if(hasDef){
+  defFields.push(`<label class="fld">默认模型<select id="agdm">${so([{id:'',label:'节点自身默认'+(wd.model?`（${modelLabel(c,wd.model)}）`:'')},...(c.models||[]).filter(x=>x.id)],nd.model)}</select></label>`);
+  if((c.efforts||[]).length)defFields.push(`<label class="fld">默认推理强度<select id="agde">${so([{id:'',label:'节点自身默认'+(wd.effort?`（${EFFORT[wd.effort]||wd.effort}）`:'')},...(c.efforts||[]).map(e=>({id:e,label:EFFORT[e]||e}))],nd.effort)}</select></label>`);
+  if((c.permission_modes||[]).length)defFields.push(`<label class="fld">默认权限模式<select id="agdp">${so([{id:'',label:'节点自身默认'+(wd.permission_mode?`（${modeLabel(c,wd.permission_mode)}）`:'')},...(c.permission_modes||[])],nd.permission_mode)}</select></label>`);
+ }
+ $('agdef').innerHTML=hasDef?`<div class="grid4">${defFields.join('')}</div>
+  <p class="hint">优先级：对话里的设置 &gt; 这里的节点默认 &gt; 节点启动参数。修改后会立即推送给该节点最近 24 小时内活跃的会话。</p>`:'<p class="hint">该节点不支持会话设置。</p>';
  if(!$('agd').open)$('agd').showModal()}
 async function saveAgentLabel(){const body={region:$('agr').value.trim(),mono:$('agm').value.trim(),color:$('agc').value.trim()};
- if($('agdm')&&$('agdp').value==='yolo'&&localStorage.getItem('agentloom_yolo_ok')!=='1'){if(!confirm(YOLO_TEXT))return;localStorage.setItem('agentloom_yolo_ok','1')}
+ if($('agdp')&&$('agdp').value==='yolo'&&localStorage.getItem('agentloom_yolo_ok')!=='1'){if(!confirm(YOLO_TEXT))return;localStorage.setItem('agentloom_yolo_ok','1')}
  const r=await jfetch(`/api/agents/${encodeURIComponent(agEdit)}/meta`,{method:'PATCH',headers:jh,body:JSON.stringify(body)});if(!r.ok)return toast(errOf(r)||'保存失败');
- if($('agdm')){const dv={model:$('agdm').value,effort:$('agde').value,permission_mode:$('agdp').value};
+ if($('agdm')){const dv={model:$('agdm').value,effort:$('agde')?$('agde').value:'',permission_mode:$('agdp')?$('agdp').value:''};
   const r2=await jfetch(`/api/agents/${encodeURIComponent(agEdit)}/defaults`,{method:'PUT',headers:jh,body:JSON.stringify(dv)});if(!r2.ok)return toast(errOf(r2)||'默认值保存失败');
   if(agents[agEdit])agents[agEdit].node_defaults=r2.data.defaults;renderPills()}
  $('agd').close();toast('节点设置已保存（持久生效）')}

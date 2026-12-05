@@ -175,6 +175,9 @@ def create_adapter(kind: str, **kwargs) -> BaseAdapter:
             api_key=kwargs.get("api_key"),
             hermes_env=kwargs.get("hermes_env") or "~/.hermes/.env",
             hermes_bin=kwargs.get("hermes_bin") or "hermes",
+            model=kwargs.get("model") or "",
+            effort=kwargs.get("effort") or "",
+            system_prompt=kwargs.get("system_prompt") or "",
             timeout=timeout,
         )
     if normalized == "openai":
